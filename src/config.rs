@@ -82,7 +82,9 @@ pub struct GitHubConfig {
     pub branch: String,
     #[serde(default = "default_manifest_path")]
     pub manifest_path: String,
-    /// Fine-grained Personal Access Token with read-only `Contents` permission on the manifest repo.
+    /// Optional GitHub Personal Access Token (leave empty for a public manifest repo;
+    /// add a read-only `Contents` token for private repos or a higher API rate limit).
+    #[serde(default)]
     pub token: String,
     /// Shared secret configured in the GitHub repository webhook (`X-Hub-Signature-256`).
     #[serde(default)]
@@ -224,9 +226,6 @@ impl PublisherConfig {
         }
         if self.github.owner.trim().is_empty() || self.github.repo.trim().is_empty() {
             bail!("publisherconfig.json: github.owner and github.repo must be set");
-        }
-        if self.github.token.trim().is_empty() {
-            bail!("publisherconfig.json: github.token must be set");
         }
 
         // Security safeguard: ensure secrets and staging are NEVER placed inside public `cdn-files/`.

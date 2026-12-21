@@ -136,7 +136,7 @@ impl ManifestSyncer {
         self.inner.lock().await.status.clone()
     }
 
-    /// Fetch `manifest.json` from the private GitHub repository and reconcile `cdn-files/`.
+    /// Fetch `manifest.json` from the GitHub repository and reconcile `cdn-files/`.
     pub async fn sync_from_github(&self, trigger: &str, force: bool) -> Result<SyncStatus> {
         let mut inner = self.inner.lock().await;
         let gh = &self.cfg.github;
@@ -153,8 +153,11 @@ impl ManifestSyncer {
             .get(&url)
             .header(reqwest::header::ACCEPT, "application/vnd.github.raw+json")
             .header(reqwest::header::USER_AGENT, "EchoVR-CDN-Publisher/0.1")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .bearer_auth(gh.token.trim());
+            .header("X-GitHub-Api-Version", "2022-11-28");
+
+        if !gh.token.trim().is_empty() {
+            req = req.bearer_auth(gh.token.trim());
+        }
 
         if !force {
             if let Some(etag) = &inner.etag {

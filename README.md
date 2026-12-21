@@ -1,10 +1,10 @@
-# EchoVR CDN Publisher
+# EchoVR CDN Publisher (`cdn-publisher`)
 
 Self-hosted staging upload portal and 2-person GitHub `manifest.json` promoter for a local static CDN.
 
 - **Discord OAuth2 portal (`publish.example.com`):** Checks server membership and required role ID(s) from `discordconfig.json` (hot-reloaded on every request, no Discord bot required).
 - **Multi-GB chunked uploads:** Slices uploads in the browser into ≤25 MiB chunks (below Cloudflare's 100 MiB proxy cap), reassembles into private `staging/`, computes SHA-256, and displays a copy-paste `manifest.json` snippet.
-- **2-person approval via private GitHub repo:** Only files whose path & exact SHA-256 are merged into `manifest.json` on your protected branch are promoted into `cdn-files/`.
+- **2-person approval via GitHub repo (public audit trail):** Only files whose path & exact SHA-256 are merged into `manifest.json` on your protected branch are promoted into `cdn-files/`. Because uploads are gated by Discord roles and the repo holds only hashes/paths (no binaries), the manifest repo can be **public** for full transparency.
 - **Instant GitHub Webhook + Polling fallback:** Promotes immediately on PR merge via HMAC-SHA256 verified webhooks (`POST /webhooks/github`), plus a 60-second polling fallback and a manual **Sync from GitHub Now** button.
 
 ---
@@ -28,7 +28,7 @@ C:\echovr-cdn\
 ├── Caddyfile
 ├── cdn-publisher.exe
 ├── discordconfig.json        <-- Discord OAuth2 + guild/role IDs (hot-reloaded)
-├── publisherconfig.json      <-- GitHub repo/token/webhook secret + paths
+├── publisherconfig.json      <-- GitHub repo/webhook secret + paths
 ├── start-cdn.bat
 ├── audit.jsonl               <-- Created automatically
 ├── staging\                  <-- Private uploads (created automatically)
@@ -78,9 +78,9 @@ Example `discordconfig.json`:
 
 ---
 
-## 4. Configure the Private GitHub Manifest Repo (2-Person Gate)
+## 4. Configure the GitHub Manifest Repo (Public 2-Person Audit Gate)
 
-1. Create a **private** GitHub repository (e.g., `cdn-manifest`) containing:
+1. Create a **public** GitHub repository (e.g., `cdn-manifest`) containing:
    - `manifest.json` (start from `manifest.example.json`)
    - `.github/CODEOWNERS`:
      ```text
@@ -93,15 +93,12 @@ Example `discordconfig.json`:
      - Check **Dismiss stale pull request approvals when new commits are pushed**
      - Check **Require review from Code Owners**
    - Enable **Block force pushes** and leave the bypass list empty so nobody can push straight to `main`.
-3. Create a **Read-Only Fine-Grained Token** (**GitHub Settings → Developer settings → Personal access tokens → Fine-grained tokens**):
-   - Repository access: **Only select repositories** → your manifest repo
-   - Permissions → Repository permissions → **Contents: Read-only**
-   - Paste into `github.token` in `publisherconfig.json`.
-4. Add the **GitHub Webhook** (**Repo Settings → Webhooks → Add webhook**):
+3. Add the **GitHub Webhook** (**Repo Settings → Webhooks → Add webhook**):
    - **Payload URL:** `https://publish.example.com/webhooks/github`
    - **Content type:** `application/json`
    - **Secret:** same string as `github.webhook_secret` in `publisherconfig.json`
    - **Events:** Just the `push` event
+4. *(Optional)* **GitHub Token:** For a public repo, leave `"token": ""` in `publisherconfig.json` (conditional `If-None-Match` polling returns `304 Not Modified`, which does not count against GitHub's unauthenticated rate limit). If you want a higher API quota (5,000 req/hr) or choose to make the repo private later, create a Fine-Grained Personal Access Token with **Contents: Read-only** on the manifest repo and paste it into `github.token`.
 
 ---
 
@@ -159,6 +156,6 @@ endlocal
 ## Day-to-Day Publishing Workflow
 
 1. **Person A** signs into `https://publish.example.com` with Discord, drops the build file, sets the target CDN path (e.g., `builds/v35/echovr.zip`), and clicks **Upload to Staging**.
-2. **Person A** clicks **Copy manifest.json snippet**, opens `manifest.json` in the private GitHub repo, and opens a Pull Request.
+2. **Person A** clicks **Copy manifest.json snippet**, opens `manifest.json` in the GitHub manifest repo, and opens a Pull Request.
 3. **Person B** (another approved CODEOWNER) reviews the PR and clicks **Approve & Merge**.
 4. GitHub fires the signed webhook → `cdn-publisher` verifies the staged file's SHA-256 and promotes it atomically into `cdn-files/` → live immediately on `https://cdn.example.com/...`.

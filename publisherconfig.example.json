@@ -21,7 +21,7 @@
     "repo": "echovr-cdn-manifest",
     "branch": "main",
     "manifest_path": "manifest.json",
-    "token": "github_pat_READ_ONLY_CONTENTS_TOKEN",
+    "token": "",
     "webhook_secret": "REPLACE_WITH_RANDOM_WEBHOOK_SECRET",
     "poll_interval_secs": 60
   }
