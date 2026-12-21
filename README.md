@@ -1,4 +1,4 @@
-# EchoVR CDN Publisher (`cdn-publisher`)
+# EchoVR CDN Publisher
 
 Self-hosted staging upload portal and 2-person GitHub `manifest.json` promoter for a local static CDN.
 
