@@ -1,0 +1,28 @@
+{
+  "bind_addr": "127.0.0.1:8081",
+  "public_origin": "https://publish.example.com",
+  "cdn_public_base_url": "https://cdn.example.com",
+  "discord_config_path": "discordconfig.json",
+  "staging_dir": "staging",
+  "cdn_files_dir": "cdn-files",
+  "trash_dir": "trash",
+  "audit_log_path": "audit.jsonl",
+  "session_secret": "REPLACE_WITH_64_CHAR_RANDOM_HEX_SECRET",
+  "session_ttl_hours": 8,
+  "max_chunk_bytes": 52428800,
+  "max_upload_bytes": 21474836480,
+  "delete_unlisted_files": true,
+  "prune_staged_after_promote": true,
+  "protected_files": [
+    "randomDownloadTestFile"
+  ],
+  "github": {
+    "owner": "YOUR_GITHUB_ORG_OR_USER",
+    "repo": "echovr-cdn-manifest",
+    "branch": "main",
+    "manifest_path": "manifest.json",
+    "token": "github_pat_READ_ONLY_CONTENTS_TOKEN",
+    "webhook_secret": "REPLACE_WITH_RANDOM_WEBHOOK_SECRET",
+    "poll_interval_secs": 60
+  }
+}

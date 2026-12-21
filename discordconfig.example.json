@@ -1,0 +1,9 @@
+{
+  "client_id": "YOUR_DISCORD_APPLICATION_CLIENT_ID",
+  "client_secret": "YOUR_DISCORD_APPLICATION_CLIENT_SECRET",
+  "redirect_uri": "https://publish.example.com/auth/discord/callback",
+  "guild_id": "YOUR_DISCORD_SERVER_GUILD_ID",
+  "required_role_ids": [
+    "YOUR_REQUIRED_ROLE_ID"
+  ]
+}

@@ -1,0 +1,613 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EchoVR CDN Publisher</title>
+  <style>
+    :root {
+      --bg: #0b101a;
+      --surface: #121928;
+      --surface-2: #182236;
+      --border: #26344f;
+      --text: #e6edf7;
+      --muted: #8ea1be;
+      --accent: #5865f2;
+      --accent-hover: #4752c4;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --err: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background: radial-gradient(circle at top right, #16203a 0%, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    .container { max-width: 1120px; margin: 0 auto; padding: 24px 20px 64px; }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 16px; flex-wrap: wrap;
+      padding-bottom: 18px; margin-bottom: 24px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand h1 { margin: 0; font-size: 20px; letter-spacing: 0.2px; }
+    .brand small { color: var(--muted); font-size: 13px; }
+    .user-box { display: flex; align-items: center; gap: 12px; }
+    .avatar { width: 34px; height: 34px; border-radius: 50%; background: var(--surface-2); object-fit: cover; border: 1px solid var(--border); }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 20px;
+    }
+    .card h2 { margin: 0 0 12px; font-size: 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .muted { color: var(--muted); font-size: 13px; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .btn:hover { border-color: #3d527a; background: #1e2b45; }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+    .btn-danger { border-color: #5c242b; color: #fca5a5; }
+    .btn-danger:hover { background: #3b151a; }
+    .btn-sm { padding: 5px 10px; font-size: 12px; }
+
+    .login-wrap { max-width: 460px; margin: 90px auto; text-align: center; }
+    .login-wrap h1 { margin-bottom: 8px; }
+    .alert {
+      padding: 12px 14px; border-radius: 8px; margin: 14px 0; font-size: 13px; text-align: left;
+      border: 1px solid var(--border); background: var(--surface-2);
+    }
+    .alert-err { border-color: #7f1d1d; background: #2c1215; color: #fecaca; }
+    .alert-ok { border-color: #14532d; background: #0f291a; color: #bbf7d0; }
+    .alert-warn { border-color: #78350f; background: #2b1d0e; color: #fde68a; }
+
+    .dropzone {
+      border: 2px dashed var(--border);
+      border-radius: 10px;
+      padding: 28px 16px;
+      text-align: center;
+      cursor: pointer;
+      background: rgba(24, 34, 54, 0.45);
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .dropzone.dragover { border-color: var(--accent); background: rgba(88, 101, 242, 0.12); }
+    .form-row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; align-items: center; }
+    input[type="text"] {
+      flex: 1; min-width: 240px;
+      background: var(--bg); color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px;
+      padding: 9px 12px; font-family: var(--mono); font-size: 13px;
+    }
+    .progress-wrap { margin-top: 14px; display: none; }
+    .progress-bar-bg { height: 10px; background: var(--bg); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
+    .progress-bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), #38bdf8); transition: width 0.15s; }
+    .progress-meta { display: flex; justify-content: space-between; margin-top: 6px; font-size: 12px; color: var(--muted); font-family: var(--mono); }
+
+    pre {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px; overflow-x: auto; font-family: var(--mono); font-size: 12px; margin: 10px 0 0;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.4px; }
+    .mono { font-family: var(--mono); font-size: 12px; }
+    .pill {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
+      text-transform: uppercase; letter-spacing: 0.4px;
+    }
+    .pill-ok { background: rgba(34, 197, 94, 0.16); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.35); }
+    .pill-warn { background: rgba(245, 158, 11, 0.16); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.35); }
+    .pill-muted { background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .hidden { display: none !important; }
+    a.link { color: #93c5fd; text-decoration: none; }
+    a.link:hover { text-decoration: underline; }
+    .table-wrap { overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <!-- Login View -->
+    <div id="login-view" class="card login-wrap hidden">
+      <h1>EchoVR CDN Publisher</h1>
+      <p class="muted">Upload candidate builds to local staging.<br/>Promotion to live CDN requires a 2-person GitHub PR approval on <code>manifest.json</code>.</p>
+      <div id="auth-error-box" class="alert alert-err hidden"></div>
+      <div style="margin-top: 22px;">
+        <a href="/auth/discord/login" class="btn btn-primary" style="font-size: 14px; padding: 11px 20px;">
+          Sign in with Discord
+        </a>
+      </div>
+      <p class="muted" style="margin-top: 16px; font-size: 12px;">
+        Requires membership &amp; approved role in the configured Discord server.
+      </p>
+    </div>
+
+    <!-- Main Authenticated App -->
+    <div id="app-view" class="hidden">
+      <header>
+        <div class="brand">
+          <h1>EchoVR CDN Publisher</h1>
+          <small id="repo-subtitle">Staging Portal &amp; GitHub Manifest Promoter</small>
+        </div>
+        <div class="user-box">
+          <img id="user-avatar" class="avatar hidden" alt="" />
+          <div>
+            <div id="user-name" style="font-weight: 600; font-size: 14px;"></div>
+            <div id="user-sub" class="muted" style="font-size: 12px;"></div>
+          </div>
+          <button id="logout-btn" class="btn btn-sm">Sign out</button>
+        </div>
+      </header>
+
+      <!-- Upload to Staging -->
+      <section class="card">
+        <h2>
+          <span>1. Upload File to Staging</span>
+          <span class="muted" id="chunk-info"></span>
+        </h2>
+        <div id="dropzone" class="dropzone">
+          <div style="font-weight: 600; margin-bottom: 4px;">Drop a file here or click to browse</div>
+          <div class="muted" id="selected-file-label">Supports multi-GB files via automatic chunked upload</div>
+          <input id="file-input" type="file" class="hidden" />
+        </div>
+        <div class="form-row">
+          <input id="target-path" type="text" placeholder="Target CDN path, e.g. builds/v35/echovr.zip" />
+          <button id="upload-btn" class="btn btn-primary" disabled>Upload to Staging</button>
+          <button id="cancel-upload-btn" class="btn btn-danger hidden">Cancel</button>
+        </div>
+        <div id="progress-wrap" class="progress-wrap">
+          <div class="progress-bar-bg"><div id="progress-fill" class="progress-bar-fill"></div></div>
+          <div class="progress-meta">
+            <span id="progress-text">Preparing...</span>
+            <span id="progress-speed"></span>
+          </div>
+        </div>
+        <div id="upload-result" class="alert alert-ok hidden">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+            <strong id="upload-result-title">Uploaded to staging!</strong>
+            <div class="actions">
+              <button id="copy-snippet-btn" class="btn btn-sm btn-primary">Copy manifest.json snippet</button>
+              <a id="open-github-pr-link" class="btn btn-sm" target="_blank" rel="noopener">Open manifest.json on GitHub</a>
+            </div>
+          </div>
+          <pre id="upload-snippet"></pre>
+        </div>
+        <div id="upload-error" class="alert alert-err hidden"></div>
+      </section>
+
+      <!-- Staged Files -->
+      <section class="card">
+        <h2>
+          <span>2. Staged Files (Waiting for Approved GitHub PR)</span>
+          <button id="refresh-btn" class="btn btn-sm">Refresh</button>
+        </h2>
+        <p class="muted" style="margin-top:0;">
+          Staged files are private and not served publicly until a 2-person approved PR adds their path &amp; SHA-256 to <code>manifest.json</code>.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Suggested CDN Path</th>
+                <th>Size</th>
+                <th>SHA-256</th>
+                <th>Uploaded By</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="staged-tbody">
+              <tr><td colspan="5" class="muted">Loading...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Live CDN Manifest & Sync -->
+      <section class="card">
+        <h2>
+          <span>3. Approved GitHub Manifest &amp; Live CDN</span>
+          <button id="sync-btn" class="btn btn-sm btn-primary">Sync from GitHub Now</button>
+        </h2>
+        <div id="sync-meta" class="muted" style="margin-bottom: 10px;"></div>
+        <div id="sync-error" class="alert alert-err hidden"></div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>CDN Path</th>
+                <th>Status</th>
+                <th>Size</th>
+                <th>SHA-256</th>
+                <th>Notes</th>
+              </tr>
+            </thead>
+            <tbody id="manifest-tbody">
+              <tr><td colspan="5" class="muted">Not synced yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Audit Log -->
+      <section class="card">
+        <h2><span>Recent Audit Log</span></h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Time (UTC)</th>
+                <th>Event</th>
+                <th>Actor</th>
+                <th>Detail</th>
+              </tr>
+            </thead>
+            <tbody id="audit-tbody">
+              <tr><td colspan="4" class="muted">No events yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    const state = {
+      config: null,
+      user: null,
+      selectedFile: null,
+      activeUpload: null,
+      abortCtrl: null,
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function fmtBytes(n) {
+      if (n == null) return '-';
+      const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+      let u = 0, v = Number(n);
+      while (v >= 1024 && u < units.length - 1) { v /= 1024; u++; }
+      return `${v.toFixed(u === 0 ? 0 : 2)} ${units[u]}`;
+    }
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, (c) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[c]));
+    }
+
+    function manifestSnippet(path, sha256) {
+      return JSON.stringify({ [path]: { sha256 } }, null, 2).replace(/^\{\n|\n\}$/g, '');
+    }
+
+    async function api(url, opts = {}) {
+      const headers = Object.assign({ 'X-Requested-With': 'fetch' }, opts.headers || {});
+      const resp = await fetch(url, Object.assign({}, opts, { headers }));
+      const text = await resp.text();
+      let data = null;
+      try { data = text ? JSON.parse(text) : null; } catch {}
+      if (!resp.ok) {
+        throw new Error((data && data.error) || text || `HTTP ${resp.status}`);
+      }
+      return data;
+    }
+
+    function showAuthErrorFromQuery() {
+      const params = new URLSearchParams(location.search);
+      const err = params.get('auth_error');
+      if (!err) return;
+      const box = $('auth-error-box');
+      const messages = {
+        not_in_guild: 'Access denied: your Discord account is not a member of the configured Discord server.',
+        missing_role: 'Access denied: your Discord account does not have a required publisher role in this server.',
+        state_mismatch: 'Login expired or state mismatch. Please try signing in again.',
+        discord_error: 'Discord authentication failed. Check discordconfig.json and try again.',
+      };
+      box.textContent = messages[err] || `Authentication error: ${err}`;
+      box.classList.remove('hidden');
+      history.replaceState({}, '', '/');
+    }
+
+    async function init() {
+      showAuthErrorFromQuery();
+      try {
+        const me = await api('/api/me');
+        if (!me.authenticated) {
+          $('login-view').classList.remove('hidden');
+          return;
+        }
+        state.user = me.user;
+        state.config = me.config;
+        $('app-view').classList.remove('hidden');
+        $('user-name').textContent = me.user.display_name;
+        $('user-sub').textContent = `@${me.user.username} (${me.user.user_id})`;
+        if (me.user.avatar_url) {
+          $('user-avatar').src = me.user.avatar_url;
+          $('user-avatar').classList.remove('hidden');
+        }
+        $('repo-subtitle').textContent =
+          `Manifest: ${me.config.github_repo} (${me.config.github_branch}) → ${me.config.cdn_public_base_url}`;
+        const chunkMb = Math.max(1, Math.floor(Math.min(25 * 1024 * 1024, me.config.max_chunk_bytes) / (1024 * 1024)));
+        $('chunk-info').textContent = `Chunk size: ${chunkMb} MiB · Max file: ${fmtBytes(me.config.max_upload_bytes)}`;
+        $('open-github-pr-link').href =
+          `https://github.com/${me.config.github_repo}/blob/${me.config.github_branch}/${me.config.github_manifest_path}`;
+        await refreshState();
+      } catch (e) {
+        $('login-view').classList.remove('hidden');
+        $('auth-error-box').textContent = `Failed to load session: ${e.message}`;
+        $('auth-error-box').classList.remove('hidden');
+      }
+    }
+
+    async function refreshState() {
+      const data = await api('/api/state');
+      renderStaged(data.staged || []);
+      renderSync(data.sync || {});
+      renderAudit(data.audit || []);
+    }
+
+    function renderStaged(items) {
+      const tb = $('staged-tbody');
+      if (!items.length) {
+        tb.innerHTML = '<tr><td colspan="5" class="muted">No files currently waiting in staging.</td></tr>';
+        return;
+      }
+      tb.innerHTML = items.map((item) => `
+        <tr>
+          <td class="mono">${esc(item.suggested_path)}<div class="muted">${esc(item.original_filename)}</div></td>
+          <td class="mono">${fmtBytes(item.size)}</td>
+          <td class="mono" title="${esc(item.sha256)}">${esc(item.sha256.slice(0, 16))}…</td>
+          <td>${esc(item.uploaded_by_name)}<div class="muted">${esc(item.uploaded_at.slice(0, 19).replace('T', ' '))}Z</div></td>
+          <td>
+            <div class="actions">
+              <button class="btn btn-sm" onclick="copySnippet('${esc(item.suggested_path)}','${esc(item.sha256)}', this)">Copy JSON</button>
+              <button class="btn btn-sm" onclick="copyText('${esc(item.sha256)}', this)">Copy SHA</button>
+              <button class="btn btn-sm btn-danger" onclick="deleteStaged('${esc(item.sha256)}')">Delete</button>
+            </div>
+          </td>
+        </tr>
+      `).join('');
+    }
+
+    function renderSync(sync) {
+      const meta = sync.last_sync_at
+        ? `Last synced: ${sync.last_sync_at.slice(0, 19).replace('T', ' ')}Z (trigger: ${sync.last_source || 'unknown'})`
+        : 'Waiting for first GitHub sync...';
+      $('sync-meta').textContent = meta;
+
+      const errBox = $('sync-error');
+      if (sync.last_error) {
+        errBox.textContent = `Last sync error: ${sync.last_error}`;
+        errBox.classList.remove('hidden');
+      } else {
+        errBox.classList.add('hidden');
+      }
+
+      const files = sync.manifest_files || [];
+      const tb = $('manifest-tbody');
+      if (!files.length) {
+        tb.innerHTML = '<tr><td colspan="5" class="muted">No files listed in manifest.json yet.</td></tr>';
+        return;
+      }
+      const base = (state.config.cdn_public_base_url || '').replace(/\/+$/, '');
+      tb.innerHTML = files.map((f) => {
+        const pill = f.status === 'live'
+          ? '<span class="pill pill-ok">Live</span>'
+          : '<span class="pill pill-warn">Missing in staging</span>';
+        const link = f.status === 'live'
+          ? `<a class="link mono" href="${esc(base)}/${esc(f.path)}" target="_blank" rel="noopener">${esc(f.path)}</a>`
+          : `<span class="mono">${esc(f.path)}</span>`;
+        return `
+          <tr>
+            <td>${link}</td>
+            <td>${pill}</td>
+            <td class="mono">${fmtBytes(f.size)}</td>
+            <td class="mono" title="${esc(f.sha256)}">${esc(f.sha256.slice(0, 16))}…</td>
+            <td class="muted">${esc(f.notes || '')}</td>
+          </tr>
+        `;
+      }).join('');
+    }
+
+    function renderAudit(entries) {
+      const tb = $('audit-tbody');
+      if (!entries.length) {
+        tb.innerHTML = '<tr><td colspan="4" class="muted">No audit events recorded yet.</td></tr>';
+        return;
+      }
+      tb.innerHTML = entries.map((e) => `
+        <tr>
+          <td class="mono muted">${esc(e.timestamp.slice(0, 19).replace('T', ' '))}</td>
+          <td><span class="pill pill-muted">${esc(e.event)}</span></td>
+          <td>${esc(e.actor)}</td>
+          <td class="mono">${esc(e.detail)}</td>
+        </tr>
+      `).join('');
+    }
+
+    window.copyText = async (text, btn) => {
+      await navigator.clipboard.writeText(text);
+      const old = btn.textContent;
+      btn.textContent = 'Copied!';
+      setTimeout(() => { btn.textContent = old; }, 1200);
+    };
+
+    window.copySnippet = async (path, sha256, btn) => {
+      await copyText(manifestSnippet(path, sha256), btn);
+    };
+
+    window.deleteStaged = async (sha256) => {
+      if (!confirm('Delete this staged file?')) return;
+      try {
+        await api(`/api/staged/${sha256}`, { method: 'DELETE' });
+        await refreshState();
+      } catch (e) {
+        alert(`Delete failed: ${e.message}`);
+      }
+    };
+
+    // Drag & drop + file selection
+    const dropzone = $('dropzone');
+    const fileInput = $('file-input');
+    dropzone.addEventListener('click', () => fileInput.click());
+    dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.classList.add('dragover'); });
+    dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+    dropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('dragover');
+      if (e.dataTransfer.files && e.dataTransfer.files[0]) selectFile(e.dataTransfer.files[0]);
+    });
+    fileInput.addEventListener('change', () => {
+      if (fileInput.files && fileInput.files[0]) selectFile(fileInput.files[0]);
+    });
+
+    function selectFile(file) {
+      state.selectedFile = file;
+      $('selected-file-label').textContent = `Selected: ${file.name} (${fmtBytes(file.size)})`;
+      if (!$('target-path').value.trim()) {
+        $('target-path').value = file.name.replace(/^\/+/, '');
+      }
+      $('upload-btn').disabled = false;
+      $('upload-error').classList.add('hidden');
+    }
+
+    $('upload-btn').addEventListener('click', startUpload);
+    $('cancel-upload-btn').addEventListener('click', async () => {
+      if (state.abortCtrl) state.abortCtrl.abort();
+      if (state.activeUpload) {
+        try { await api(`/api/uploads/${state.activeUpload}`, { method: 'DELETE' }); } catch {}
+      }
+    });
+
+    async function startUpload() {
+      const file = state.selectedFile;
+      const targetPath = $('target-path').value.trim().replace(/^\/+/, '');
+      if (!file || !targetPath) return;
+
+      const chunkSize = Math.min(25 * 1024 * 1024, state.config.max_chunk_bytes);
+      const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+
+      $('upload-btn').disabled = true;
+      $('cancel-upload-btn').classList.remove('hidden');
+      $('progress-wrap').style.display = 'block';
+      $('upload-result').classList.add('hidden');
+      $('upload-error').classList.add('hidden');
+      $('progress-fill').style.width = '0%';
+      $('progress-text').textContent = 'Initializing upload...';
+      $('progress-speed').textContent = '';
+
+      state.abortCtrl = new AbortController();
+      const started = performance.now();
+
+      try {
+        const initResp = await api('/api/uploads/init', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            suggested_path: targetPath,
+            filename: file.name,
+            total_size: file.size,
+            total_chunks: totalChunks,
+          }),
+          signal: state.abortCtrl.signal,
+        });
+        state.activeUpload = initResp.upload_id;
+
+        let uploaded = 0;
+        for (let i = 0; i < totalChunks; i++) {
+          const start = i * chunkSize;
+          const end = Math.min(file.size, start + chunkSize);
+          const slice = file.slice(start, end);
+          $('progress-text').textContent = `Uploading chunk ${i + 1} / ${totalChunks} (${fmtBytes(uploaded)} / ${fmtBytes(file.size)})`;
+
+          await api(`/api/uploads/${state.activeUpload}/chunk/${i}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: slice,
+            signal: state.abortCtrl.signal,
+          });
+
+          uploaded = end;
+          const pct = file.size > 0 ? Math.round((uploaded / file.size) * 100) : 100;
+          $('progress-fill').style.width = `${pct}%`;
+          const elapsedSec = Math.max(0.1, (performance.now() - started) / 1000);
+          $('progress-speed').textContent = `${fmtBytes(uploaded / elapsedSec)}/s`;
+        }
+
+        $('progress-text').textContent = 'Assembling & verifying SHA-256 on server...';
+        const done = await api(`/api/uploads/${state.activeUpload}/complete`, {
+          method: 'POST',
+          signal: state.abortCtrl.signal,
+        });
+
+        const snippet = manifestSnippet(done.staged.suggested_path, done.staged.sha256);
+        $('upload-snippet').textContent = snippet;
+        $('upload-result-title').textContent = done.promoted_immediately
+          ? 'Uploaded & immediately promoted (already approved in manifest.json)!'
+          : 'Uploaded to staging! Add this entry to manifest.json via a 2-person PR:';
+        $('copy-snippet-btn').onclick = () => copyText(snippet, $('copy-snippet-btn'));
+        $('upload-result').classList.remove('hidden');
+        $('progress-fill').style.width = '100%';
+        $('progress-text').textContent = 'Complete!';
+
+        state.selectedFile = null;
+        fileInput.value = '';
+        $('selected-file-label').textContent = 'Supports multi-GB files via automatic chunked upload';
+        $('target-path').value = '';
+        await refreshState();
+      } catch (e) {
+        if (e.name === 'AbortError') {
+          $('upload-error').textContent = 'Upload cancelled.';
+        } else {
+          $('upload-error').textContent = `Upload failed: ${e.message}`;
+        }
+        $('upload-error').classList.remove('hidden');
+      } finally {
+        state.activeUpload = null;
+        state.abortCtrl = null;
+        $('cancel-upload-btn').classList.add('hidden');
+        $('upload-btn').disabled = !state.selectedFile;
+      }
+    }
+
+    $('refresh-btn').addEventListener('click', () => refreshState().catch((e) => alert(e.message)));
+    $('sync-btn').addEventListener('click', async () => {
+      $('sync-btn').disabled = true;
+      $('sync-btn').textContent = 'Syncing...';
+      try {
+        await api('/api/sync', { method: 'POST' });
+        await refreshState();
+      } catch (e) {
+        alert(`Sync failed: ${e.message}`);
+        await refreshState().catch(() => {});
+      } finally {
+        $('sync-btn').disabled = false;
+        $('sync-btn').textContent = 'Sync from GitHub Now';
+      }
+    });
+
+    $('logout-btn').addEventListener('click', async () => {
+      try { await api('/auth/logout', { method: 'POST' }); } catch {}
+      location.href = '/';
+    });
+
+    init();
+  </script>
+</body>
+</html>

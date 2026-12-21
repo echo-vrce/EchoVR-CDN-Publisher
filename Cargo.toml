@@ -1,0 +1,44 @@
+[package]
+name = "echovr-cdn-publisher"
+version = "0.1.0"
+edition = "2021"
+description = "Self-hosted Echo VR CDN staging portal (Discord OAuth2) and GitHub manifest.json promoter"
+
+[[bin]]
+name = "cdn-publisher"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23"
+bytes = "1"
+hex = "0.4.3"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1"] }
+rand = "0.10.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11.0"
+subtle = "2.6"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+url = "2.5"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "native-tls", "http2", "system-proxy"] }
+
+[target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider", "http2", "system-proxy"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
