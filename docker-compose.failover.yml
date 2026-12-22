@@ -1,0 +1,27 @@
+services:
+  failover:
+    build:
+      context: .
+      dockerfile: Dockerfile.failover
+    restart: unless-stopped
+    volumes:
+      - ./failoverconfig.json:/data/failoverconfig.json:ro
+      - ./cdn-files:/data/cdn-files
+      - ./trash:/data/trash
+      - ./logs:/data/logs
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - failover
+    volumes:
+      - ./Caddyfile.failover:/etc/caddy/Caddyfile:ro
+      - ./cdn-files:/srv/cdn:ro
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    depends_on:
+      - caddy
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARED_TOKEN}

@@ -1,0 +1,23 @@
+:8080 {
+    handle /webhooks/github {
+        reverse_proxy failover:8082
+    }
+
+    handle {
+        @blocked not method GET HEAD
+        respond @blocked 405
+
+        root * /srv/cdn
+
+        file_server {
+            hide .git .DS_Store
+        }
+
+        @compressible path *.json *.txt *.sig
+        encode @compressible zstd gzip
+
+        header Cache-Control "no-store"
+        header Access-Control-Allow-Origin *
+        header X-Content-Type-Options "nosniff"
+    }
+}

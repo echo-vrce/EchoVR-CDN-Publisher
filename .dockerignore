@@ -1,0 +1,12 @@
+target/
+.git/
+discordconfig.json
+publisherconfig.json
+failoverconfig.json
+audit.jsonl
+failover-audit.jsonl
+*.log
+staging/
+cdn-files/
+trash/
+.env

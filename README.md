@@ -256,6 +256,36 @@ Route `/webhooks/github` to `cdn-failover.exe` (`127.0.0.1:8082`) and serve `cdn
    ```
 5. **Check failover health locally:** `curl.exe http://127.0.0.1:8082/status` shows every manifest file's sync state (`live` vs `pending`) and recent audit events.
 
+### Running the Failover Server in Docker Compose (Linux / NAS / Windows)
+
+You can run **`cdn-failover`**, **Caddy**, and **`cloudflared`** together in Docker with **zero host ports exposed**:
+
+1. Clone this repo onto your failover machine and copy the template files:
+   ```bash
+   cp failoverconfig.example.json failoverconfig.json
+   cp Caddyfile.failover.example Caddyfile.failover
+   mkdir -p cdn-files trash logs
+   ```
+2. Edit **`failoverconfig.json`** with two Docker-specific values (plus your primary URL, repo, and webhook secret):
+   ```json
+   "bind_addr": "0.0.0.0:8082",
+   "audit_log_path": "logs/failover-audit.jsonl",
+   ```
+3. Create a `.env` file with your failover tunnel token from Cloudflare Zero Trust:
+   ```text
+   CLOUDFLARED_TOKEN=eyJhIjoi...your_failover_tunnel_token...
+   ```
+4. In Cloudflare Zero Trust → your failover tunnel → **Routes**, point `cdn2.example.com` to **`http://caddy:8080`** (using the Docker service name `caddy`, not `127.0.0.1`).
+5. Build and start the stack:
+   ```bash
+   docker compose -f docker-compose.failover.yml up -d --build
+   ```
+6. Check logs or sync status anytime:
+   ```bash
+   docker compose -f docker-compose.failover.yml logs -f failover
+   docker compose -f docker-compose.failover.yml exec caddy wget -qO- http://failover:8082/status
+   ```
+
 ### How Clients Fail Over Automatically
 - **Launcher Multi-Mirror (Free):** Configure both `https://cdn.example.com/` and `https://cdn2.example.com/` in your launcher's mirror list—it probes both concurrently via `randomDownloadTestFile` and automatically falls back to the healthy mirror if primary goes down.
 - **Single-URL Failover (Optional):** Use Cloudflare Load Balancing (or swap the `cdn` tunnel route) to point `cdn.example.com` at the backup tunnel during an outage.
