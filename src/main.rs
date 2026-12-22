@@ -1,10 +1,3 @@
-mod audit;
-mod auth;
-mod config;
-mod crypto;
-mod manifest;
-mod staging;
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,14 +18,15 @@ use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 use url::form_urlencoded;
 
-use crate::audit::AuditLog;
-use crate::auth::{
-    authenticate_request, build_authorize_url, clear_cookie, complete_discord_oauth, get_cookie,
-    make_cookie, sign_session, verify_csrf, AuthFailure, OAUTH_STATE_COOKIE, SESSION_COOKIE,
+use echovr_cdn_publisher::audit::AuditLog;
+use echovr_cdn_publisher::auth::{
+    self, authenticate_request, build_authorize_url, clear_cookie, complete_discord_oauth,
+    get_cookie, make_cookie, sign_session, verify_csrf, AuthFailure, OAUTH_STATE_COOKIE,
+    SESSION_COOKIE,
 };
-use crate::config::{DiscordConfig, PublisherConfig};
-use crate::manifest::{push_matches_branch, verify_github_signature, ManifestSyncer};
-use crate::staging::StagingStore;
+use echovr_cdn_publisher::config::{DiscordConfig, PublisherConfig};
+use echovr_cdn_publisher::manifest::{push_matches_branch, verify_github_signature, ManifestSyncer};
+use echovr_cdn_publisher::staging::StagingStore;
 
 const UI_HTML: &str = include_str!("ui.html");
 
@@ -88,6 +82,7 @@ async fn main() -> Result<()> {
     let audit = Arc::new(AuditLog::new(cfg.audit_log_path.clone()));
     let http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(20))
         .build()?;
     let syncer = ManifestSyncer::new(
         cfg.clone(),

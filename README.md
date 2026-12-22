@@ -1,4 +1,4 @@
-# EchoVR CDN Publisher (`cdn-publisher`)
+# EchoVR CDN Publisher
 
 Self-hosted staging upload portal and 2-person GitHub `manifest.json` promoter for a local static CDN.
 
@@ -9,13 +9,17 @@ Self-hosted staging upload portal and 2-person GitHub `manifest.json` promoter f
 
 ---
 
-## 1. Build the Standalone Executable
+## 1. Build the Standalone Executables
 
 ```powershell
 cargo build --release
 ```
 
-Copy `target\release\cdn-publisher.exe` onto your CDN host into your CDN directory (e.g., `C:\echovr-cdn\`).
+This builds two standalone executables in `target\release\`:
+- **`cdn-publisher.exe`** — Runs on your **primary** CDN host (Discord staging portal + GitHub manifest promoter).
+- **`cdn-failover.exe`** — Runs on any **failover / backup** CDN host (read-only mirror that syncs live files immediately from primary and verifies every SHA-256 against GitHub `manifest.json`).
+
+Copy `target\release\cdn-publisher.exe` onto your primary CDN host into your CDN directory (e.g., `C:\echovr-cdn\`).
 
 ---
 
@@ -159,3 +163,99 @@ endlocal
 2. **Person A** clicks **Copy manifest.json snippet**, opens `manifest.json` in the GitHub manifest repo, and opens a Pull Request.
 3. **Person B** (another approved CODEOWNER) reviews the PR and clicks **Approve & Merge**.
 4. GitHub fires the signed webhook → `cdn-publisher` verifies the staged file's SHA-256 and promotes it atomically into `cdn-files/` → live immediately on `https://cdn.example.com/...`.
+5. *(With failover enabled)* GitHub also fires the failover webhook → `cdn-failover` pulls the newly approved file from primary (with automatic retry if primary is still promoting), verifies its SHA-256 against `manifest.json`, and promotes it live on your backup tunnel (e.g., `https://cdn2.example.com/...`).
+
+---
+
+## 7. Failover / Backup CDN Server (`cdn-failover.exe`)
+
+The failover server runs **no Discord auth, no staging uploads, and no portal UI**—it watches the same GitHub `manifest.json`, pulls missing/updated files from your primary CDN using resumable HTTP `Range` downloads, verifies every file's SHA-256 against `manifest.json` before going live, and serves `cdn-files/` through its own Caddy + `cloudflared` tunnel.
+
+### Folder Layout on the Failover Server
+
+```text
+C:\echovr-cdn-failover\
+├── Caddyfile
+├── cdn-failover.exe
+├── failoverconfig.json       <-- Copied from failoverconfig.example.json
+├── start-failover.bat
+├── failover-audit.jsonl      <-- Created automatically
+├── trash\                    <-- Soft-deleted files removed from manifest.json
+└── cdn-files\                <-- ONLY folder served publicly by Caddy
+```
+
+### Failover `Caddyfile`
+
+Route `/webhooks/github` to `cdn-failover.exe` (`127.0.0.1:8082`) and serve `cdn-files/` for everything else—so your failover server only needs **one** Cloudflare Tunnel route (e.g., `cdn2.example.com` → `http://127.0.0.1:8080`):
+
+```caddyfile
+127.0.0.1:8080 {
+    handle /webhooks/github {
+        reverse_proxy 127.0.0.1:8082
+    }
+
+    handle {
+        @blocked not method GET HEAD
+        respond @blocked 405
+
+        root * C:\echovr-cdn-failover\cdn-files
+
+        file_server {
+            hide .git .DS_Store
+        }
+
+        @compressible path *.json *.txt *.sig
+        encode @compressible zstd gzip
+
+        header Cache-Control "no-store"
+        header Access-Control-Allow-Origin *
+        header X-Content-Type-Options "nosniff"
+    }
+}
+```
+
+### Failover Setup Steps
+
+1. **Create a second Cloudflare Tunnel** on the failover server and add a **Published application** route:
+   - **Subdomain:** `cdn2` *(or `cdn-backup`)* | **Domain:** `example.com`
+   - **Service Type:** `HTTP` | **URL:** `127.0.0.1:8080`
+   - Add `cdn2.example.com` to your Cloudflare **Bypass cache** rule as well (change operator from `equals` to `is in`: `cdn.example.com`, `cdn2.example.com`).
+2. **Create `failoverconfig.json`** (from `failoverconfig.example.json`) pointing `primary_cdn_base_url` at `https://cdn.example.com` and `github` at your `cdn-manifest` repo.
+3. **Add a second GitHub Webhook** on `cdn-manifest` for instant sync on merge:
+   - **Payload URL:** `https://cdn2.example.com/webhooks/github`
+   - **Content type:** `application/json`
+   - **Secret:** same string as `github.webhook_secret` in `failoverconfig.json`
+   - **Events:** Just the `push` event
+   - *(Even if a webhook is missed, `cdn-failover.exe` also polls `manifest.json` every 30s using free ETag `304` checks, and automatically retries with `5s → 15s → 30s → 60s` backoff if the primary is still promoting a large file.)*
+4. **Startup batch file (`start-failover.bat`):**
+   ```bat
+   @echo off
+   setlocal
+
+   set "CDN_DIR=C:\echovr-cdn-failover"
+   set "CADDY_EXE=C:\path\to\caddy.exe"
+   set "FAILOVER_EXE=C:\echovr-cdn-failover\cdn-failover.exe"
+
+   tasklist /FI "IMAGENAME eq cloudflared.exe" 2>NUL | find /I "cloudflared.exe" >NUL
+   if errorlevel 1 (
+       net start cloudflared >NUL 2>&1
+   )
+
+   tasklist /FI "IMAGENAME eq cdn-failover.exe" 2>NUL | find /I "cdn-failover.exe" >NUL
+   if errorlevel 1 (
+       start "CDN Failover" "%FAILOVER_EXE%" --config "%CDN_DIR%\failoverconfig.json"
+   )
+
+   tasklist /FI "IMAGENAME eq caddy.exe" 2>NUL | find /I "caddy.exe" >NUL
+   if errorlevel 1 (
+       cd /d "%CDN_DIR%"
+       "%CADDY_EXE%" run --config "%CDN_DIR%\Caddyfile"
+   )
+
+   endlocal
+   ```
+5. **Check failover health locally:** `curl.exe http://127.0.0.1:8082/status` shows every manifest file's sync state (`live` vs `pending`) and recent audit events.
+
+### How Clients Fail Over Automatically
+- **Launcher Multi-Mirror (Free):** Configure both `https://cdn.example.com/` and `https://cdn2.example.com/` in your launcher's mirror list—it probes both concurrently via `randomDownloadTestFile` and automatically falls back to the healthy mirror if primary goes down.
+- **Single-URL Failover (Optional):** Use Cloudflare Load Balancing (or swap the `cdn` tunnel route) to point `cdn.example.com` at the backup tunnel during an outage.

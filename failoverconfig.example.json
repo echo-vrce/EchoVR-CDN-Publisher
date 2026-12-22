@@ -1,0 +1,23 @@
+{
+  "bind_addr": "127.0.0.1:8082",
+  "primary_cdn_base_url": "https://cdn.example.com",
+  "cdn_files_dir": "cdn-files",
+  "trash_dir": "trash",
+  "audit_log_path": "failover-audit.jsonl",
+  "delete_unlisted_files": true,
+  "protected_files": [
+    "randomDownloadTestFile"
+  ],
+  "sync_protected_from_primary": true,
+  "download_timeout_secs": 3600,
+  "retry_delays_secs": [5, 15, 30, 60],
+  "github": {
+    "owner": "YOUR_GITHUB_ORG_OR_USER",
+    "repo": "cdn-manifest",
+    "branch": "main",
+    "manifest_path": "manifest.json",
+    "token": "",
+    "webhook_secret": "REPLACE_WITH_RANDOM_WEBHOOK_SECRET",
+    "poll_interval_secs": 30
+  }
+}

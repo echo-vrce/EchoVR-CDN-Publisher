@@ -2,11 +2,19 @@
 name = "echovr-cdn-publisher"
 version = "0.1.0"
 edition = "2021"
-description = "Self-hosted Echo VR CDN staging portal (Discord OAuth2) and GitHub manifest.json promoter"
+description = "Self-hosted Echo VR CDN staging portal (Discord OAuth2), GitHub manifest.json promoter, and failover mirror syncer"
+
+[lib]
+name = "echovr_cdn_publisher"
+path = "src/lib.rs"
 
 [[bin]]
 name = "cdn-publisher"
 path = "src/main.rs"
+
+[[bin]]
+name = "cdn-failover"
+path = "src/bin/cdn_failover.rs"
 
 [dependencies]
 anyhow = "1.0.105"
