@@ -17,6 +17,7 @@ use tracing::{info, warn};
 use crate::audit::AuditLog;
 use crate::config::GitHubConfig;
 use crate::crypto::{is_valid_sha256, random_hex, sha256_file};
+use crate::fs_ops::{self, MoveOutcome, ReplaceOutcome};
 use crate::manifest::Manifest;
 use crate::staging::{join_safe_rel, sanitize_rel_path};
 
@@ -52,6 +53,10 @@ pub struct FailoverConfig {
     /// Short retry backoff delays (in seconds) when a newly merged file isn't live on primary yet.
     #[serde(default = "default_retry_delays")]
     pub retry_delays_secs: Vec<u64>,
+    /// Brief delay (in seconds) after a GitHub push webhook before pulling from primary, giving
+    /// the primary CDN publisher a head start to promote newly approved files without racing.
+    #[serde(default = "default_webhook_delay_secs")]
+    pub webhook_delay_secs: u64,
     pub github: GitHubConfig,
 }
 
@@ -85,6 +90,10 @@ fn default_download_timeout_secs() -> u64 {
 
 fn default_retry_delays() -> Vec<u64> {
     vec![5, 15, 30, 60]
+}
+
+fn default_webhook_delay_secs() -> u64 {
+    5
 }
 
 impl FailoverConfig {
@@ -173,7 +182,15 @@ pub struct FailoverSyncStatus {
     pub synced_last_run: Vec<String>,
     pub trashed_last_run: Vec<String>,
     pub pending_files: Vec<String>,
+    #[serde(default)]
+    pub locked_trash_files: Vec<String>,
     pub manifest_files: Vec<FailoverFileStatus>,
+}
+
+impl FailoverSyncStatus {
+    pub fn needs_retry(&self) -> bool {
+        !self.pending_files.is_empty() || !self.locked_trash_files.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,7 +218,11 @@ struct FailoverInner {
     last_manifest: Option<Manifest>,
     status: FailoverSyncStatus,
     hash_cache: HashMap<PathBuf, (FileStamp, String)>,
+    live_etags: HashMap<PathBuf, String>,
+    stale_etags: HashMap<(String, String), (String, u32)>,
 }
+
+const MAX_STALE_ETAG_SKIPS: u32 = 10;
 
 pub struct FailoverSyncer {
     cfg: FailoverConfig,
@@ -228,12 +249,18 @@ impl FailoverSyncer {
                 last_manifest: None,
                 status: FailoverSyncStatus::default(),
                 hash_cache: HashMap::new(),
+                live_etags: HashMap::new(),
+                stale_etags: HashMap::new(),
             }),
         }
     }
 
     pub fn retry_delays(&self) -> &[u64] {
         &self.cfg.retry_delays_secs
+    }
+
+    pub fn webhook_delay(&self) -> Duration {
+        Duration::from_secs(self.cfg.webhook_delay_secs)
     }
 
     pub async fn status(&self) -> FailoverSyncStatus {
@@ -411,29 +438,46 @@ impl FailoverSyncer {
                 if existing_local.exists() {
                     if let Ok((actual, size)) = sha256_file(&existing_local) {
                         if actual == *expected_sha {
-                            if let Ok(()) =
-                                promote_local_copy(&existing_local, &target_path, &tmp_dir)
-                            {
-                                if let Some(stamp) = FileStamp::from_path(&target_path) {
-                                    inner
-                                        .hash_cache
-                                        .insert(target_path.clone(), (stamp, expected_sha.clone()));
+                            match promote_local_copy(&existing_local, &target_path, &tmp_dir) {
+                                Ok(ReplaceOutcome::Replaced) => {
+                                    if let Some(stamp) = FileStamp::from_path(&target_path) {
+                                        inner
+                                            .hash_cache
+                                            .insert(target_path.clone(), (stamp, expected_sha.clone()));
+                                    }
+                                    synced.push(rel_path.clone());
+                                    self.audit.record(
+                                        "file_synced_local",
+                                        trigger,
+                                        format!("{rel_path} ({expected_sha}, {size} bytes)"),
+                                    );
+                                    manifest_files.push(FailoverFileStatus {
+                                        path: rel_path.clone(),
+                                        sha256: expected_sha.clone(),
+                                        notes: notes.clone(),
+                                        status: "live".to_string(),
+                                        size: Some(size),
+                                        error: None,
+                                    });
+                                    continue;
                                 }
-                                synced.push(rel_path.clone());
-                                self.audit.record(
-                                    "file_synced_local",
-                                    trigger,
-                                    format!("{rel_path} ({expected_sha}, {size} bytes)"),
-                                );
-                                manifest_files.push(FailoverFileStatus {
-                                    path: rel_path.clone(),
-                                    sha256: expected_sha.clone(),
-                                    notes: notes.clone(),
-                                    status: "live".to_string(),
-                                    size: Some(size),
-                                    error: None,
-                                });
-                                continue;
+                                Ok(ReplaceOutcome::Locked(err)) => {
+                                    let err_msg = format!(
+                                        "target file is currently in use ({err}); will retry automatically"
+                                    );
+                                    warn!(path = %rel_path, error = %err, "deferred local replace because target file is in use");
+                                    pending.push(rel_path.clone());
+                                    manifest_files.push(FailoverFileStatus {
+                                        path: rel_path.clone(),
+                                        sha256: expected_sha.clone(),
+                                        notes: notes.clone(),
+                                        status: "pending".to_string(),
+                                        size: fs::metadata(&target_path).ok().map(|m| m.len()),
+                                        error: Some(err_msg),
+                                    });
+                                    continue;
+                                }
+                                Err(_) => {}
                             }
                         }
                     }
@@ -443,32 +487,117 @@ impl FailoverSyncer {
             // Otherwise, download from the primary CDN with Range resume + SHA-256 verification.
             let url = build_primary_url(&self.cfg.primary_cdn_base_url, rel_path);
             let part_path = tmp_dir.join(format!("{expected_sha}.part"));
+            let stale_key = (rel_path.clone(), expected_sha.clone());
+
+            // Avoid repeatedly downloading (and locking on Windows!) the previous version from
+            // primary when primary's Caddy still advertises the exact same ETag.
+            let known_stale_etag = inner
+                .stale_etags
+                .get(&stale_key)
+                .filter(|(_, skips)| *skips < MAX_STALE_ETAG_SKIPS)
+                .map(|(etag, _)| etag.clone())
+                .or_else(|| {
+                    if target_path.exists() {
+                        inner.live_etags.get(&target_path).cloned()
+                    } else {
+                        None
+                    }
+                });
+
+            if !part_matches_hash(&part_path, expected_sha) {
+                if let Some(stale_etag) = known_stale_etag {
+                    if self.primary_has_same_etag(&url, &stale_etag).await {
+                        let entry = inner
+                            .stale_etags
+                            .entry(stale_key.clone())
+                            .or_insert_with(|| (stale_etag, 0));
+                        entry.1 = entry.1.saturating_add(1);
+                        let err_msg = "primary CDN still serving previous version (unchanged ETag); waiting for primary promotion".to_string();
+                        warn!(path = %rel_path, "skipping download: {err_msg}");
+                        pending.push(rel_path.clone());
+                        manifest_files.push(FailoverFileStatus {
+                            path: rel_path.clone(),
+                            sha256: expected_sha.clone(),
+                            notes: notes.clone(),
+                            status: "pending".to_string(),
+                            size: None,
+                            error: Some(err_msg),
+                        });
+                        continue;
+                    } else {
+                        inner.stale_etags.remove(&stale_key);
+                    }
+                }
+            }
+
             match self
                 .download_and_verify(&url, &part_path, expected_sha)
                 .await
             {
-                Ok(size) => {
-                    atomic_replace(&part_path, &target_path, &tmp_dir)?;
-                    if let Some(stamp) = FileStamp::from_path(&target_path) {
-                        inner
-                            .hash_cache
-                            .insert(target_path.clone(), (stamp, expected_sha.clone()));
+                Ok(DownloadOutcome::Verified { size, etag }) => {
+                    match fs_ops::atomic_replace(&part_path, &target_path, &tmp_dir)? {
+                        ReplaceOutcome::Replaced => {
+                            if let Some(stamp) = FileStamp::from_path(&target_path) {
+                                inner
+                                    .hash_cache
+                                    .insert(target_path.clone(), (stamp, expected_sha.clone()));
+                            }
+                            if let Some(etag) = etag {
+                                inner.live_etags.insert(target_path.clone(), etag);
+                            }
+                            inner.stale_etags.remove(&stale_key);
+                            live_by_hash.insert(expected_sha.clone(), target_path.clone());
+                            synced.push(rel_path.clone());
+                            info!(path = %rel_path, sha256 = %expected_sha, size, "synced file from primary CDN");
+                            self.audit.record(
+                                "file_synced",
+                                trigger,
+                                format!("{rel_path} ({expected_sha}, {size} bytes)"),
+                            );
+                            manifest_files.push(FailoverFileStatus {
+                                path: rel_path.clone(),
+                                sha256: expected_sha.clone(),
+                                notes: notes.clone(),
+                                status: "live".to_string(),
+                                size: Some(size),
+                                error: None,
+                            });
+                        }
+                        ReplaceOutcome::Locked(err) => {
+                            // Keep verified `part_path` in `.tmp/` so the next retry promotes it
+                            // instantly without re-downloading.
+                            let err_msg = format!(
+                                "verified download ready, but target file is currently in use ({err}); will retry automatically"
+                            );
+                            warn!(path = %rel_path, error = %err, "deferred promote because live file is in use");
+                            pending.push(rel_path.clone());
+                            manifest_files.push(FailoverFileStatus {
+                                path: rel_path.clone(),
+                                sha256: expected_sha.clone(),
+                                notes: notes.clone(),
+                                status: "pending".to_string(),
+                                size: Some(size),
+                                error: Some(err_msg),
+                            });
+                        }
                     }
-                    live_by_hash.insert(expected_sha.clone(), target_path.clone());
-                    synced.push(rel_path.clone());
-                    info!(path = %rel_path, sha256 = %expected_sha, size, "synced file from primary CDN");
-                    self.audit.record(
-                        "file_synced",
-                        trigger,
-                        format!("{rel_path} ({expected_sha}, {size} bytes)"),
+                }
+                Ok(DownloadOutcome::HashMismatch { actual_sha, etag }) => {
+                    if let Some(etag) = etag {
+                        inner.stale_etags.insert(stale_key, (etag, 0));
+                    }
+                    let err_msg = format!(
+                        "SHA-256 mismatch from primary CDN for {url}: expected {expected_sha}, got {actual_sha}"
                     );
+                    warn!(path = %rel_path, error = %err_msg, "failed to sync file from primary CDN (will retry)");
+                    pending.push(rel_path.clone());
                     manifest_files.push(FailoverFileStatus {
                         path: rel_path.clone(),
                         sha256: expected_sha.clone(),
                         notes: notes.clone(),
-                        status: "live".to_string(),
-                        size: Some(size),
-                        error: None,
+                        status: "pending".to_string(),
+                        size: None,
+                        error: Some(err_msg),
                     });
                 }
                 Err(e) => {
@@ -505,8 +634,8 @@ impl FailoverSyncer {
                 let url = build_primary_url(&self.cfg.primary_cdn_base_url, &rel);
                 let tmp_file = tmp_dir.join(format!("prot_{}", random_hex(8)));
                 match self.download_unverified(&url, &tmp_file).await {
-                    Ok(size) => {
-                        if atomic_replace(&tmp_file, &target_path, &tmp_dir).is_ok() {
+                    Ok(size) => match fs_ops::atomic_replace(&tmp_file, &target_path, &tmp_dir) {
+                        Ok(ReplaceOutcome::Replaced) => {
                             info!(path = %rel, size, "bootstrapped protected file from primary CDN");
                             self.audit.record(
                                 "protected_synced",
@@ -514,7 +643,10 @@ impl FailoverSyncer {
                                 format!("{rel} ({size} bytes)"),
                             );
                         }
-                    }
+                        Ok(ReplaceOutcome::Locked(_)) | Err(_) => {
+                            let _ = fs::remove_file(&tmp_file);
+                        }
+                    },
                     Err(e) => {
                         let _ = fs::remove_file(&tmp_file);
                         warn!(path = %rel, error = %format!("{e:#}"), "could not bootstrap protected file from primary");
@@ -525,6 +657,7 @@ impl FailoverSyncer {
 
         // 4. Soft-delete unlisted files in `cdn-files/` into `trash/<timestamp>/`.
         let mut trashed = Vec::new();
+        let mut locked_trash_files = Vec::new();
         if self.cfg.delete_unlisted_files {
             let protected: HashSet<String> = self
                 .cfg
@@ -535,27 +668,38 @@ impl FailoverSyncer {
 
             let live_files = walk_relative_files(&self.cfg.cdn_files_dir)?;
             let trash_stamp = OffsetDateTime::now_utc().unix_timestamp().to_string();
+            let trash_batch_dir = self.cfg.trash_dir.join(&trash_stamp);
 
             for rel in live_files {
                 if desired_paths.contains(&rel) || protected.contains(&rel) {
                     continue;
                 }
                 let src = join_safe_rel(&self.cfg.cdn_files_dir, &rel)?;
-                let dst = join_safe_rel(&self.cfg.trash_dir.join(&trash_stamp), &rel)?;
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
+                let dst = join_safe_rel(&trash_batch_dir, &rel)?;
+                match fs_ops::move_to_trash(&src, &dst)? {
+                    MoveOutcome::Moved => {
+                        inner.hash_cache.remove(&src);
+                        inner.live_etags.remove(&src);
+                        trashed.push(rel.clone());
+                        self.audit.record(
+                            "file_trashed",
+                            trigger,
+                            format!("{rel} -> trash/{trash_stamp}/{rel}"),
+                        );
+                    }
+                    MoveOutcome::Locked(err) => {
+                        warn!(
+                            path = %rel,
+                            error = %err,
+                            "unlisted file is currently in use by an active download; deferring move to trash"
+                        );
+                        locked_trash_files.push(rel.clone());
+                    }
                 }
-                if fs::rename(&src, &dst).is_err() {
-                    fs::copy(&src, &dst)?;
-                    fs::remove_file(&src)?;
-                }
-                inner.hash_cache.remove(&src);
-                trashed.push(rel.clone());
-                self.audit.record(
-                    "file_trashed",
-                    trigger,
-                    format!("{rel} -> trash/{trash_stamp}/{rel}"),
-                );
+            }
+            if trash_batch_dir.exists() {
+                prune_empty_dirs(&trash_batch_dir, &trash_batch_dir);
+                let _ = fs::remove_dir(&trash_batch_dir);
             }
             prune_empty_dirs(&self.cfg.cdn_files_dir, &self.cfg.cdn_files_dir);
         }
@@ -577,10 +721,11 @@ impl FailoverSyncer {
                 "failover_sync",
                 trigger,
                 format!(
-                    "synced={}, trashed={}, pending={}",
+                    "synced={}, trashed={}, pending={}, locked_trash={}",
                     synced.len(),
                     trashed.len(),
-                    pending.len()
+                    pending.len(),
+                    locked_trash_files.len()
                 ),
             );
         }
@@ -593,25 +738,46 @@ impl FailoverSyncer {
             synced_last_run: synced,
             trashed_last_run: trashed,
             pending_files: pending,
+            locked_trash_files,
             manifest_files,
         };
         inner.status = status.clone();
         Ok(status)
     }
 
+    async fn primary_has_same_etag(&self, url: &str, expected_stale_etag: &str) -> bool {
+        let Ok(resp) = self
+            .api_http
+            .head(url)
+            .header(USER_AGENT, "EchoVR-CDN-Failover/0.1")
+            .send()
+            .await
+        else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        resp.headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|etag| etag == expected_stale_etag)
+    }
+
     /// Stream-download `url` into `part_path` with HTTP `Range` resume, then strictly verify
-    /// that its SHA-256 matches `expected_sha`. If the hash mismatches, removes `part_path` and fails.
+    /// that its SHA-256 matches `expected_sha`. If the hash mismatches, removes `part_path` and
+    /// returns `DownloadOutcome::HashMismatch`.
     async fn download_and_verify(
         &self,
         url: &str,
         part_path: &Path,
         expected_sha: &str,
-    ) -> Result<u64> {
+    ) -> Result<DownloadOutcome> {
         // Check if an existing `.part` file already has the full expected hash.
         if part_path.exists() {
             if let Ok((existing_sha, size)) = sha256_file(part_path) {
                 if existing_sha == expected_sha {
-                    return Ok(size);
+                    return Ok(DownloadOutcome::Verified { size, etag: None });
                 }
             }
         }
@@ -649,6 +815,12 @@ impl FailoverSyncer {
             bail!("primary CDN returned HTTP {status} for {url}");
         }
 
+        let resp_etag = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(ToString::to_string);
+
         let resuming = if status == StatusCode::PARTIAL_CONTENT && existing_len > 0 {
             resp.headers()
                 .get(CONTENT_RANGE)
@@ -679,12 +851,18 @@ impl FailoverSyncer {
         if actual_sha != expected_sha {
             // Discard mismatched file (e.g. primary still serving previous version during promotion).
             let _ = fs::remove_file(part_path);
-            bail!(
-                "SHA-256 mismatch from primary CDN for {url}: expected {expected_sha}, got {actual_sha}"
-            );
+            return Ok(DownloadOutcome::HashMismatch {
+                actual_sha,
+                // Only treat the ETag as definitively stale when we downloaded the full file from
+                // byte 0 (a resumed partial file could have mismatched due to an interrupted swap).
+                etag: if resuming { None } else { resp_etag },
+            });
         }
 
-        Ok(size)
+        Ok(DownloadOutcome::Verified {
+            size,
+            etag: resp_etag,
+        })
     }
 
     async fn download_unverified(&self, url: &str, dst_path: &Path) -> Result<u64> {
@@ -709,6 +887,20 @@ impl FailoverSyncer {
     }
 }
 
+enum DownloadOutcome {
+    Verified { size: u64, etag: Option<String> },
+    HashMismatch { actual_sha: String, etag: Option<String> },
+}
+
+fn part_matches_hash(part_path: &Path, expected_sha: &str) -> bool {
+    if !part_path.exists() {
+        return false;
+    }
+    sha256_file(part_path)
+        .map(|(sha, _)| sha == expected_sha)
+        .unwrap_or(false)
+}
+
 fn build_primary_url(base: &str, rel_path: &str) -> String {
     let base = base.trim().trim_end_matches('/');
     let encoded_segments: Vec<String> = rel_path
@@ -718,31 +910,19 @@ fn build_primary_url(base: &str, rel_path: &str) -> String {
     format!("{base}/{}", encoded_segments.join("/"))
 }
 
-fn promote_local_copy(src: &Path, dst: &Path, tmp_dir: &Path) -> Result<()> {
+fn promote_local_copy(src: &Path, dst: &Path, tmp_dir: &Path) -> Result<ReplaceOutcome> {
     let tmp_target = tmp_dir.join(format!("link_{}", random_hex(8)));
     if fs::hard_link(src, &tmp_target).is_err() {
         fs::copy(src, &tmp_target)?;
     }
-    atomic_replace(&tmp_target, dst, tmp_dir)
-}
-
-fn atomic_replace(src: &Path, dst: &Path, tmp_dir: &Path) -> Result<()> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if dst.exists() {
-        let backup = tmp_dir.join(format!("old_{}", random_hex(8)));
-        fs::rename(dst, &backup)?;
-        if let Err(e) = fs::rename(src, dst) {
-            let _ = fs::rename(&backup, dst);
-            let _ = fs::remove_file(src);
-            return Err(e.into());
+    let outcome = fs_ops::atomic_replace(&tmp_target, dst, tmp_dir);
+    match &outcome {
+        Ok(ReplaceOutcome::Replaced) => {}
+        _ => {
+            let _ = fs::remove_file(&tmp_target);
         }
-        let _ = fs::remove_file(&backup);
-    } else {
-        fs::rename(src, dst)?;
     }
-    Ok(())
+    outcome
 }
 
 fn cached_sha256(
@@ -960,6 +1140,7 @@ mod tests {
             sync_protected_from_primary: true,
             download_timeout_secs: 60,
             retry_delays_secs: vec![1],
+            webhook_delay_secs: 0,
             github: GitHubConfig {
                 owner: "org".into(),
                 repo: "cdn-manifest".into(),
@@ -1008,5 +1189,221 @@ mod tests {
             fs::read(cdn_dir.join("randomDownloadTestFile")).unwrap(),
             b"probe-bytes"
         );
+    }
+
+    #[tokio::test]
+    async fn failover_skips_redownloading_stale_etag_until_primary_updates() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::RwLock;
+
+        let old_bytes = b"primary-old-version-payload".to_vec();
+        let new_bytes = b"primary-new-version-payload-v2".to_vec();
+        let new_sha = hex::encode(Sha256::digest(&new_bytes));
+
+        let served: Arc<RwLock<(Vec<u8>, String)>> =
+            Arc::new(RwLock::new((old_bytes.clone(), "\"etag-v1\"".to_string())));
+        let get_count = Arc::new(AtomicUsize::new(0));
+        let head_count = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        {
+            let served = Arc::clone(&served);
+            let get_count = Arc::clone(&get_count);
+            let head_count = Arc::clone(&head_count);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let served = Arc::clone(&served);
+                    let get_count = Arc::clone(&get_count);
+                    let head_count = Arc::clone(&head_count);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let served = Arc::clone(&served);
+                            let get_count = Arc::clone(&get_count);
+                            let head_count = Arc::clone(&head_count);
+                            async move {
+                                let (data, etag) = served.read().unwrap().clone();
+                                let resp = if req.method() == http::Method::HEAD {
+                                    head_count.fetch_add(1, Ordering::SeqCst);
+                                    Response::builder()
+                                        .status(HttpStatus::OK)
+                                        .header(header::ETAG, etag)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap()
+                                } else {
+                                    get_count.fetch_add(1, Ordering::SeqCst);
+                                    Response::builder()
+                                        .status(HttpStatus::OK)
+                                        .header(header::ETAG, etag)
+                                        .body(Full::new(Bytes::from(data)))
+                                        .unwrap()
+                                };
+                                Ok::<_, std::convert::Infallible>(resp)
+                            }
+                        });
+                        let _ = AutoBuilder::new(TokioExecutor::new())
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            });
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cdn_dir = tmp.path().join("cdn-files");
+        let trash_dir = tmp.path().join("trash");
+        let audit_path = tmp.path().join("failover-audit.jsonl");
+
+        let cfg = FailoverConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            primary_cdn_base_url: format!("http://{addr}"),
+            cdn_files_dir: cdn_dir.clone(),
+            trash_dir,
+            audit_log_path: audit_path.clone(),
+            delete_unlisted_files: true,
+            protected_files: vec![],
+            sync_protected_from_primary: false,
+            download_timeout_secs: 60,
+            retry_delays_secs: vec![1],
+            webhook_delay_secs: 0,
+            github: GitHubConfig {
+                owner: "org".into(),
+                repo: "cdn-manifest".into(),
+                branch: "main".into(),
+                manifest_path: "manifest.json".into(),
+                token: String::new(),
+                webhook_secret: "whsec".into(),
+                poll_interval_secs: 30,
+            },
+        };
+
+        let audit = Arc::new(AuditLog::new(audit_path));
+        let syncer = FailoverSyncer::new(
+            cfg,
+            audit,
+            build_api_client().unwrap(),
+            build_download_client(60).unwrap(),
+        );
+
+        let mut files = BTreeMap::new();
+        files.insert("game.zip".to_string(), ManifestEntry::Short(new_sha));
+        let manifest = Manifest { version: 1, files };
+
+        // 1st attempt: primary still serves v1 -> GET downloads v1, detects mismatch, records stale ETag.
+        let s1 = syncer.apply_manifest_direct(&manifest, "test").await.unwrap();
+        assert_eq!(s1.pending_files, vec!["game.zip"]);
+        assert_eq!(get_count.load(Ordering::SeqCst), 1);
+
+        // 2nd attempt: primary still serves v1 with same ETag -> HEAD short-circuits, NO GET!
+        let s2 = syncer.apply_manifest_direct(&manifest, "test").await.unwrap();
+        assert_eq!(s2.pending_files, vec!["game.zip"]);
+        assert_eq!(get_count.load(Ordering::SeqCst), 1);
+        assert_eq!(head_count.load(Ordering::SeqCst), 1);
+
+        // Primary finishes promoting v2 with a new ETag -> HEAD sees new ETag, GET downloads v2!
+        *served.write().unwrap() = (new_bytes.clone(), "\"etag-v2\"".to_string());
+        let s3 = syncer.apply_manifest_direct(&manifest, "test").await.unwrap();
+        assert!(s3.pending_files.is_empty());
+        assert_eq!(s3.synced_last_run, vec!["game.zip"]);
+        assert_eq!(get_count.load(Ordering::SeqCst), 2);
+        assert_eq!(fs::read(cdn_dir.join("game.zip")).unwrap(), new_bytes);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn failover_defers_locked_target_keeping_verified_part_and_locked_trash() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+
+        let new_bytes = b"failover-new-build-bytes".to_vec();
+        let new_sha = hex::encode(Sha256::digest(&new_bytes));
+
+        let mut served = HashMap::new();
+        served.insert("game.zip".to_string(), new_bytes.clone());
+        let primary_url = spawn_mock_primary(served).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cdn_dir = tmp.path().join("cdn-files");
+        let trash_dir = tmp.path().join("trash");
+        let audit_path = tmp.path().join("failover-audit.jsonl");
+
+        fs::create_dir_all(&cdn_dir).unwrap();
+        let live_game = cdn_dir.join("game.zip");
+        let old_unlisted = cdn_dir.join("obsolete.zip");
+        fs::write(&live_game, b"old-live-bytes").unwrap();
+        fs::write(&old_unlisted, b"old-unlisted-bytes").unwrap();
+
+        let cfg = FailoverConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            primary_cdn_base_url: primary_url,
+            cdn_files_dir: cdn_dir.clone(),
+            trash_dir: trash_dir.clone(),
+            audit_log_path: audit_path.clone(),
+            delete_unlisted_files: true,
+            protected_files: vec![],
+            sync_protected_from_primary: false,
+            download_timeout_secs: 60,
+            retry_delays_secs: vec![1],
+            webhook_delay_secs: 0,
+            github: GitHubConfig {
+                owner: "org".into(),
+                repo: "cdn-manifest".into(),
+                branch: "main".into(),
+                manifest_path: "manifest.json".into(),
+                token: String::new(),
+                webhook_secret: "whsec".into(),
+                poll_interval_secs: 30,
+            },
+        };
+
+        let audit = Arc::new(AuditLog::new(audit_path));
+        let syncer = FailoverSyncer::new(
+            cfg,
+            audit,
+            build_api_client().unwrap(),
+            build_download_client(60).unwrap(),
+        );
+
+        let mut files = BTreeMap::new();
+        files.insert("game.zip".to_string(), ManifestEntry::Short(new_sha.clone()));
+        let manifest = Manifest { version: 1, files };
+
+        // Lock both live `game.zip` and unlisted `obsolete.zip` like Caddy serving downloads.
+        let h1 = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&live_game)
+            .unwrap();
+        let h2 = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&old_unlisted)
+            .unwrap();
+
+        let s1 = syncer.apply_manifest_direct(&manifest, "test").await.unwrap();
+        assert!(s1.last_error.is_none());
+        assert_eq!(s1.pending_files, vec!["game.zip"]);
+        assert_eq!(s1.locked_trash_files, vec!["obsolete.zip"]);
+        assert!(s1.needs_retry());
+        // Verified `.part` file was preserved in `.tmp/`, and `obsolete.zip` was NOT copied to trash.
+        assert!(cdn_dir.join(".tmp").join(format!("{new_sha}.part")).exists());
+        assert!(!trash_dir.exists() || fs::read_dir(&trash_dir).unwrap().next().is_none());
+
+        drop(h1);
+        drop(h2);
+
+        let s2 = syncer.apply_manifest_direct(&manifest, "retry").await.unwrap();
+        assert!(!s2.needs_retry());
+        assert_eq!(s2.synced_last_run, vec!["game.zip"]);
+        assert_eq!(s2.trashed_last_run, vec!["obsolete.zip"]);
+        assert_eq!(fs::read(&live_game).unwrap(), new_bytes);
+        assert!(!old_unlisted.exists());
     }
 }

@@ -227,6 +227,7 @@
         </h2>
         <div id="sync-meta" class="muted" style="margin-bottom: 10px;"></div>
         <div id="sync-error" class="alert alert-err hidden"></div>
+        <div id="sync-locked" class="alert alert-warn hidden"></div>
         <div class="table-wrap">
           <table>
             <thead>
@@ -399,6 +400,23 @@
         errBox.classList.add('hidden');
       }
 
+      const lockedBox = $('sync-locked');
+      const lockedPromote = sync.locked_files || [];
+      const lockedTrash = sync.locked_trash_files || [];
+      if (lockedPromote.length || lockedTrash.length) {
+        const parts = [];
+        if (lockedPromote.length) {
+          parts.push(`waiting to replace: ${lockedPromote.join(', ')}`);
+        }
+        if (lockedTrash.length) {
+          parts.push(`waiting to remove: ${lockedTrash.join(', ')}`);
+        }
+        lockedBox.textContent = `Files currently being downloaded (${parts.join(' · ')}) — retrying automatically once active downloads finish.`;
+        lockedBox.classList.remove('hidden');
+      } else {
+        lockedBox.classList.add('hidden');
+      }
+
       const files = sync.manifest_files || [];
       const tb = $('manifest-tbody');
       if (!files.length) {
@@ -409,8 +427,10 @@
       tb.innerHTML = files.map((f) => {
         const pill = f.status === 'live'
           ? '<span class="pill pill-ok">Live</span>'
-          : '<span class="pill pill-warn">Missing in staging</span>';
-        const link = f.status === 'live'
+          : f.status === 'locked'
+            ? '<span class="pill pill-warn">Waiting (in use)</span>'
+            : '<span class="pill pill-warn">Missing in staging</span>';
+        const link = (f.status === 'live' || f.status === 'locked')
           ? `<a class="link mono" href="${esc(base)}/${esc(f.path)}" target="_blank" rel="noopener">${esc(f.path)}</a>`
           : `<span class="mono">${esc(f.path)}</span>`;
         return `

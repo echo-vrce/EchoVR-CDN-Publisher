@@ -11,6 +11,7 @@
   "sync_protected_from_primary": true,
   "download_timeout_secs": 3600,
   "retry_delays_secs": [5, 15, 30, 60],
+  "webhook_delay_secs": 5,
   "github": {
     "owner": "YOUR_GITHUB_ORG_OR_USER",
     "repo": "cdn-manifest",

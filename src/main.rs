@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tracing::{error, info, warn};
 use url::form_urlencoded;
 
@@ -25,7 +26,9 @@ use echovr_cdn_publisher::auth::{
     SESSION_COOKIE,
 };
 use echovr_cdn_publisher::config::{DiscordConfig, PublisherConfig};
-use echovr_cdn_publisher::manifest::{push_matches_branch, verify_github_signature, ManifestSyncer};
+use echovr_cdn_publisher::manifest::{
+    push_matches_branch, verify_github_signature, ManifestSyncer, SyncStatus,
+};
 use echovr_cdn_publisher::staging::StagingStore;
 
 const UI_HTML: &str = include_str!("ui.html");
@@ -36,6 +39,15 @@ struct AppState {
     staging: StagingStore,
     syncer: ManifestSyncer,
     audit: Arc<AuditLog>,
+    retry_locked_notify: Arc<Notify>,
+}
+
+impl AppState {
+    fn maybe_schedule_locked_retry(&self, status: &SyncStatus) {
+        if status.has_locked() {
+            self.retry_locked_notify.notify_one();
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,18 +109,60 @@ async fn main() -> Result<()> {
         staging,
         syncer,
         audit,
+        retry_locked_notify: Arc::new(Notify::new()),
     });
+
+    // Fast background retry when any live file replacement or trash move was deferred because
+    // Caddy (on Windows) was actively streaming that file to a client or failover mirror.
+    {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                st.retry_locked_notify.notified().await;
+                loop {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    match st.syncer.reconcile_cached("retry-locked").await {
+                        Ok(Some(status)) => {
+                            if !status.promoted_last_run.is_empty()
+                                || !status.trashed_last_run.is_empty()
+                            {
+                                info!(
+                                    promoted = status.promoted_last_run.len(),
+                                    trashed = status.trashed_last_run.len(),
+                                    locked = status.locked_files.len()
+                                        + status.locked_trash_files.len(),
+                                    "completed deferred locked-file sync"
+                                );
+                            }
+                            if !status.has_locked() {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            warn!("deferred locked-file retry failed: {e:#}");
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     // Initial sync on startup (non-fatal if GitHub is momentarily unreachable).
     {
         let st = Arc::clone(&state);
         tokio::spawn(async move {
             match st.syncer.sync_from_github("startup", true).await {
-                Ok(s) => info!(
-                    promoted = s.promoted_last_run.len(),
-                    missing = s.missing_in_staging.len(),
-                    "initial GitHub manifest sync complete"
-                ),
+                Ok(s) => {
+                    st.maybe_schedule_locked_retry(&s);
+                    info!(
+                        promoted = s.promoted_last_run.len(),
+                        missing = s.missing_in_staging.len(),
+                        locked = s.locked_files.len() + s.locked_trash_files.len(),
+                        "initial GitHub manifest sync complete"
+                    );
+                }
                 Err(e) => warn!("initial GitHub manifest sync failed: {e:#}"),
             }
         });
@@ -125,8 +179,9 @@ async fn main() -> Result<()> {
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                if let Err(e) = st.syncer.sync_from_github("poll", false).await {
-                    warn!("background manifest poll failed: {e:#}");
+                match st.syncer.sync_from_github("poll", false).await {
+                    Ok(s) => st.maybe_schedule_locked_retry(&s),
+                    Err(e) => warn!("background manifest poll failed: {e:#}"),
                 }
                 st.staging
                     .cleanup_abandoned_uploads(Duration::from_secs(24 * 3600));
@@ -429,8 +484,9 @@ async fn handle_github_webhook(req: Request<Incoming>, state: &Arc<AppState>) ->
         );
         let st = Arc::clone(state);
         tokio::spawn(async move {
-            if let Err(e) = st.syncer.sync_from_github("github-webhook", true).await {
-                error!("webhook-triggered manifest sync failed: {e:#}");
+            match st.syncer.sync_from_github("github-webhook", true).await {
+                Ok(s) => st.maybe_schedule_locked_retry(&s),
+                Err(e) => error!("webhook-triggered manifest sync failed: {e:#}"),
             }
         });
         return json_response(StatusCode::ACCEPTED, json!({ "ok": true, "sync": "triggered" }));
@@ -469,7 +525,10 @@ async fn route_authed_api(
             .sync_from_github(&format!("manual:{}", user.username), true)
             .await
         {
-            Ok(status) => json_response(StatusCode::OK, json!({ "ok": true, "sync": status })),
+            Ok(status) => {
+                state.maybe_schedule_locked_retry(&status);
+                json_response(StatusCode::OK, json!({ "ok": true, "sync": status }))
+            }
             Err(e) => json_error(StatusCode::BAD_GATEWAY, &format!("{e:#}")),
         };
     }
@@ -554,7 +613,10 @@ async fn route_authed_api(
                     .reconcile_cached(&format!("upload:{}", user.username))
                     .await
                 {
-                    Ok(Some(st)) => !st.promoted_last_run.is_empty(),
+                    Ok(Some(st)) => {
+                        state.maybe_schedule_locked_retry(&st);
+                        !st.promoted_last_run.is_empty()
+                    }
                     _ => false,
                 };
                 json_response(

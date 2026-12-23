@@ -9,10 +9,12 @@ use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
+use tracing::warn;
 
 use crate::audit::AuditLog;
 use crate::config::PublisherConfig;
 use crate::crypto::{is_valid_sha256, random_hex, sha256_file, verify_hmac_sha256_hex};
+use crate::fs_ops::{self, MoveOutcome, ReplaceOutcome};
 use crate::staging::{join_safe_rel, sanitize_rel_path, StagingStore};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -59,7 +61,7 @@ pub struct LiveFileStatus {
     pub path: String,
     pub sha256: String,
     pub notes: Option<String>,
-    /// `"live"` or `"missing_in_staging"`
+    /// `"live"`, `"locked"`, or `"missing_in_staging"`
     pub status: String,
     pub size: Option<u64>,
 }
@@ -73,7 +75,17 @@ pub struct SyncStatus {
     pub promoted_last_run: Vec<String>,
     pub trashed_last_run: Vec<String>,
     pub missing_in_staging: Vec<String>,
+    #[serde(default)]
+    pub locked_files: Vec<String>,
+    #[serde(default)]
+    pub locked_trash_files: Vec<String>,
     pub manifest_files: Vec<LiveFileStatus>,
+}
+
+impl SyncStatus {
+    pub fn has_locked(&self) -> bool {
+        !self.locked_files.is_empty() || !self.locked_trash_files.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,14 +237,21 @@ impl ManifestSyncer {
     }
 
     /// Re-apply the already-fetched GitHub manifest against local `staging/` (e.g. right after
-    /// someone finishes uploading a file whose PR was already merged).
+    /// someone finishes uploading a file whose PR was already merged, or when retrying a locked file).
     pub async fn reconcile_cached(&self, trigger: &str) -> Result<Option<SyncStatus>> {
         let mut inner = self.inner.lock().await;
         let Some(manifest) = inner.last_manifest.clone() else {
             return Ok(None);
         };
-        let status = self.apply_manifest_locked(&mut inner, &manifest, trigger)?;
-        Ok(Some(status))
+        match self.apply_manifest_locked(&mut inner, &manifest, trigger) {
+            Ok(status) => Ok(Some(status)),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                inner.status.last_error = Some(msg.clone());
+                self.audit.record("manifest_sync_error", trigger, &msg);
+                Err(e)
+            }
+        }
     }
 
     /// Apply a manifest directly (used in unit tests without hitting GitHub).
@@ -269,14 +288,22 @@ impl ManifestSyncer {
             validated.push((clean_path, sha, entry.notes().map(ToString::to_string)));
         }
 
-        fs::create_dir_all(&self.cfg.cdn_files_dir)?;
+        fs::create_dir_all(&self.cfg.cdn_files_dir).with_context(|| {
+            format!(
+                "create cdn_files_dir {}",
+                self.cfg.cdn_files_dir.display()
+            )
+        })?;
         let tmp_dir = self.cfg.cdn_files_dir.join(".tmp");
-        fs::create_dir_all(&tmp_dir)?;
+        fs::create_dir_all(&tmp_dir)
+            .with_context(|| format!("create temp dir {}", tmp_dir.display()))?;
 
         let mut promoted = Vec::new();
         let mut promoted_hashes: HashSet<String> = HashSet::new();
         let mut missing_in_staging = Vec::new();
         let mut missing_hashes: HashSet<String> = HashSet::new();
+        let mut locked_files = Vec::new();
+        let mut locked_hashes: HashSet<String> = HashSet::new();
         let mut manifest_files = Vec::new();
 
         // 2. Promote any missing or outdated files from `staging/blobs/<sha256>`.
@@ -313,6 +340,26 @@ impl ManifestSyncer {
                 continue;
             }
 
+            // On Windows, if Caddy is currently streaming the existing live file to a client or
+            // failover mirror, defer before re-hashing/copying a potentially multi-GB staged blob.
+            if target_path.exists() && !fs_ops::can_replace_or_delete(&target_path) {
+                warn!(
+                    path = %rel_path,
+                    "live file is currently in use by an active download; deferring replacement"
+                );
+                locked_files.push(rel_path.clone());
+                locked_hashes.insert(expected_sha.clone());
+                let size = fs::metadata(&target_path).ok().map(|m| m.len());
+                manifest_files.push(LiveFileStatus {
+                    path: rel_path.clone(),
+                    sha256: expected_sha.clone(),
+                    notes: notes.clone(),
+                    status: "locked".to_string(),
+                    size,
+                });
+                continue;
+            }
+
             // Re-verify the staged blob's SHA-256 on disk before promoting.
             let (actual_sha, size) = sha256_file(&blob_path)?;
             if actual_sha != *expected_sha {
@@ -325,7 +372,8 @@ impl ManifestSyncer {
             }
 
             if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent)?;
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("create parent dir {}", parent.display()))?;
             }
 
             let tmp_target = tmp_dir.join(format!("promote_{}", random_hex(8)));
@@ -340,18 +388,27 @@ impl ManifestSyncer {
                 })?;
             }
 
-            // Replace destination (on Windows `fs::rename` fails if destination exists).
-            if target_path.exists() {
-                let backup = tmp_dir.join(format!("old_{}", random_hex(8)));
-                fs::rename(&target_path, &backup)?;
-                if let Err(e) = fs::rename(&tmp_target, &target_path) {
-                    let _ = fs::rename(&backup, &target_path);
+            match fs_ops::atomic_replace(&tmp_target, &target_path, &tmp_dir)? {
+                ReplaceOutcome::Replaced => {}
+                ReplaceOutcome::Locked(err) => {
                     let _ = fs::remove_file(&tmp_target);
-                    return Err(e.into());
+                    warn!(
+                        path = %rel_path,
+                        error = %err,
+                        "live file is currently in use by an active download; deferring replacement"
+                    );
+                    locked_files.push(rel_path.clone());
+                    locked_hashes.insert(expected_sha.clone());
+                    let existing_size = fs::metadata(&target_path).ok().map(|m| m.len());
+                    manifest_files.push(LiveFileStatus {
+                        path: rel_path.clone(),
+                        sha256: expected_sha.clone(),
+                        notes: notes.clone(),
+                        status: "locked".to_string(),
+                        size: existing_size,
+                    });
+                    continue;
                 }
-                let _ = fs::remove_file(&backup);
-            } else {
-                fs::rename(&tmp_target, &target_path)?;
             }
 
             if let Some(stamp) = FileStamp::from_path(&target_path) {
@@ -379,7 +436,7 @@ impl ManifestSyncer {
         // 3. Optionally prune staged blobs that were promoted and are not still needed.
         if self.cfg.prune_staged_after_promote {
             for sha in &promoted_hashes {
-                if !missing_hashes.contains(sha) {
+                if !missing_hashes.contains(sha) && !locked_hashes.contains(sha) {
                     let _ = self.staging.delete_staged(sha);
                 }
             }
@@ -387,6 +444,7 @@ impl ManifestSyncer {
 
         // 4. Soft-delete unlisted files in `cdn-files/` into `trash/<timestamp>/`.
         let mut trashed = Vec::new();
+        let mut locked_trash_files = Vec::new();
         if self.cfg.delete_unlisted_files {
             let protected: HashSet<String> = self
                 .cfg
@@ -397,24 +455,37 @@ impl ManifestSyncer {
 
             let live_files = walk_relative_files(&self.cfg.cdn_files_dir)?;
             let trash_stamp = OffsetDateTime::now_utc().unix_timestamp().to_string();
+            let trash_batch_dir = self.cfg.trash_dir.join(&trash_stamp);
 
             for rel in live_files {
                 if desired_paths.contains(&rel) || protected.contains(&rel) {
                     continue;
                 }
                 let src = join_safe_rel(&self.cfg.cdn_files_dir, &rel)?;
-                let dst = join_safe_rel(&self.cfg.trash_dir.join(&trash_stamp), &rel)?;
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
+                let dst = join_safe_rel(&trash_batch_dir, &rel)?;
+                match fs_ops::move_to_trash(&src, &dst)? {
+                    MoveOutcome::Moved => {
+                        inner.hash_cache.remove(&src);
+                        trashed.push(rel.clone());
+                        self.audit.record(
+                            "file_trashed",
+                            trigger,
+                            format!("{rel} -> trash/{trash_stamp}/{rel}"),
+                        );
+                    }
+                    MoveOutcome::Locked(err) => {
+                        warn!(
+                            path = %rel,
+                            error = %err,
+                            "unlisted file is currently in use by an active download; deferring move to trash"
+                        );
+                        locked_trash_files.push(rel.clone());
+                    }
                 }
-                if fs::rename(&src, &dst).is_err() {
-                    fs::copy(&src, &dst)?;
-                    fs::remove_file(&src)?;
-                }
-                inner.hash_cache.remove(&src);
-                trashed.push(rel.clone());
-                self.audit
-                    .record("file_trashed", trigger, format!("{rel} -> trash/{trash_stamp}/{rel}"));
+            }
+            if trash_batch_dir.exists() {
+                prune_empty_dirs(&trash_batch_dir, &trash_batch_dir);
+                let _ = fs::remove_dir(&trash_batch_dir);
             }
             prune_empty_dirs(&self.cfg.cdn_files_dir, &self.cfg.cdn_files_dir);
         }
@@ -430,10 +501,11 @@ impl ManifestSyncer {
                 "manifest_sync",
                 trigger,
                 format!(
-                    "promoted={}, trashed={}, missing_in_staging={}",
+                    "promoted={}, trashed={}, missing_in_staging={}, locked={}",
                     promoted.len(),
                     trashed.len(),
-                    missing_in_staging.len()
+                    missing_in_staging.len(),
+                    locked_files.len() + locked_trash_files.len()
                 ),
             );
         }
@@ -446,6 +518,8 @@ impl ManifestSyncer {
             promoted_last_run: promoted,
             trashed_last_run: trashed,
             missing_in_staging,
+            locked_files,
+            locked_trash_files,
             manifest_files,
         };
         inner.status = status.clone();
@@ -637,5 +711,123 @@ mod tests {
         assert!(!verify_github_signature(secret, body, Some("sha256=deadbeef")));
         assert!(push_matches_branch(body, "main"));
         assert!(!push_matches_branch(body, "dev"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn defers_locked_files_without_failing_sync_and_completes_on_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let staging_dir = tmp.path().join("staging");
+        let cdn_dir = tmp.path().join("cdn-files");
+        let trash_dir = tmp.path().join("trash");
+        let audit_path = tmp.path().join("audit.jsonl");
+
+        fs::create_dir_all(cdn_dir.join("builds")).unwrap();
+        let locked_replace_path = cdn_dir.join("builds/game.zip");
+        let locked_trash_path = cdn_dir.join("old_removed.zip");
+        fs::write(&locked_replace_path, b"old-game-bytes").unwrap();
+        fs::write(&locked_trash_path, b"obsolete-being-downloaded").unwrap();
+
+        let staging = StagingStore::new(staging_dir.clone(), 1024 * 1024, 10_000_000).unwrap();
+
+        // Stage a replacement for `builds/game.zip` AND a brand-new unlocked file `builds/new.bin`.
+        let new_game = b"new-game-bytes-v2";
+        let id1 = staging
+            .init_upload("builds/game.zip", "game.zip", new_game.len() as u64, 1, "u1", "Tester")
+            .unwrap();
+        staging.write_chunk(&id1, 0, "u1", new_game).unwrap();
+        let staged_game = staging.complete_upload(&id1, "u1").unwrap();
+
+        let other_bytes = b"unlocked-new-file";
+        let id2 = staging
+            .init_upload("builds/new.bin", "new.bin", other_bytes.len() as u64, 1, "u1", "Tester")
+            .unwrap();
+        staging.write_chunk(&id2, 0, "u1", other_bytes).unwrap();
+        let staged_other = staging.complete_upload(&id2, "u1").unwrap();
+
+        let cfg = PublisherConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            public_origin: "https://publish.example.com".into(),
+            cdn_public_base_url: "https://cdn.example.com".into(),
+            discord_config_path: tmp.path().join("discordconfig.json"),
+            staging_dir,
+            cdn_files_dir: cdn_dir.clone(),
+            trash_dir: trash_dir.clone(),
+            audit_log_path: audit_path.clone(),
+            session_secret: "0123456789abcdef0123456789abcdef".into(),
+            session_ttl_hours: 8,
+            max_chunk_bytes: 1024 * 1024,
+            max_upload_bytes: 10_000_000,
+            delete_unlisted_files: true,
+            prune_staged_after_promote: true,
+            protected_files: vec!["randomDownloadTestFile".into()],
+            github: GitHubConfig {
+                owner: "org".into(),
+                repo: "repo".into(),
+                branch: "main".into(),
+                manifest_path: "manifest.json".into(),
+                token: String::new(),
+                webhook_secret: "whsec".into(),
+                poll_interval_secs: 60,
+            },
+        };
+
+        let audit = Arc::new(AuditLog::new(audit_path));
+        let syncer = ManifestSyncer::new(cfg, staging.clone(), audit, reqwest::Client::new());
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "builds/game.zip".to_string(),
+            ManifestEntry::Short(staged_game.sha256.clone()),
+        );
+        files.insert(
+            "builds/new.bin".to_string(),
+            ManifestEntry::Short(staged_other.sha256.clone()),
+        );
+        let manifest = Manifest { version: 1, files };
+
+        // Simulate Caddy holding open read handles without `FILE_SHARE_DELETE`.
+        let h1 = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&locked_replace_path)
+            .unwrap();
+        let h2 = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&locked_trash_path)
+            .unwrap();
+
+        let status = syncer.apply_manifest_direct(&manifest, "test").await.unwrap();
+        assert!(status.last_error.is_none());
+        assert_eq!(status.promoted_last_run, vec!["builds/new.bin"]);
+        assert_eq!(status.locked_files, vec!["builds/game.zip"]);
+        assert_eq!(status.locked_trash_files, vec!["old_removed.zip"]);
+        assert!(status.has_locked());
+
+        // Unlocked file was promoted; locked file still serves old version; staged blob retained;
+        // locked unlisted file was NOT duplicated into `trash/`.
+        assert_eq!(fs::read(cdn_dir.join("builds/new.bin")).unwrap(), other_bytes);
+        assert_eq!(fs::read(&locked_replace_path).unwrap(), b"old-game-bytes");
+        assert!(staging.blob_path(&staged_game.sha256).unwrap().exists());
+        assert!(locked_trash_path.exists());
+        assert!(!trash_dir.exists() || fs::read_dir(&trash_dir).unwrap().next().is_none());
+
+        // Release Caddy's read handles and retry via `reconcile_cached`.
+        drop(h1);
+        drop(h2);
+
+        let status2 = syncer.reconcile_cached("retry-locked").await.unwrap().unwrap();
+        assert!(!status2.has_locked());
+        assert_eq!(status2.promoted_last_run, vec!["builds/game.zip"]);
+        assert_eq!(status2.trashed_last_run, vec!["old_removed.zip"]);
+        assert_eq!(fs::read(&locked_replace_path).unwrap(), new_game);
+        assert!(!locked_trash_path.exists());
+        assert!(!staging.blob_path(&staged_game.sha256).unwrap().exists());
     }
 }

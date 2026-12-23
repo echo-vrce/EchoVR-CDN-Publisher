@@ -92,11 +92,18 @@ async fn main() -> Result<()> {
                     continue;
                 };
 
+                if source == "github-webhook" {
+                    let delay = st.syncer.webhook_delay();
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+
                 let mut retry_idx = 0usize;
                 loop {
                     match st.syncer.sync_from_github(&source, force || retry_idx > 0).await {
                         Ok(status) => {
-                            if status.pending_files.is_empty() {
+                            if !status.needs_retry() {
                                 if !status.synced_last_run.is_empty()
                                     || !status.trashed_last_run.is_empty()
                                     || source == "startup"
@@ -118,8 +125,9 @@ async fn main() -> Result<()> {
                                 retry_idx += 1;
                                 warn!(
                                     pending = ?status.pending_files,
+                                    locked_trash = ?status.locked_trash_files,
                                     wait_secs,
-                                    "some files not ready on primary CDN yet; scheduling retry"
+                                    "some files pending or locked; scheduling retry"
                                 );
                                 tokio::select! {
                                     _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
@@ -131,7 +139,8 @@ async fn main() -> Result<()> {
                             } else {
                                 warn!(
                                     pending = ?status.pending_files,
-                                    "files still pending on primary CDN; will retry on next poll/webhook"
+                                    locked_trash = ?status.locked_trash_files,
+                                    "files still pending or locked; will retry on next poll/webhook"
                                 );
                                 break;
                             }
@@ -156,8 +165,8 @@ async fn main() -> Result<()> {
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                let has_pending = !st.syncer.status().await.pending_files.is_empty();
-                st.schedule_sync("poll", has_pending).await;
+                let needs_retry = st.syncer.status().await.needs_retry();
+                st.schedule_sync("poll", needs_retry).await;
             }
         });
     }
