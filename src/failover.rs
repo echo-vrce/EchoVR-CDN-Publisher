@@ -218,7 +218,8 @@ struct FailoverInner {
     last_manifest: Option<Manifest>,
     status: FailoverSyncStatus,
     hash_cache: HashMap<PathBuf, (FileStamp, String)>,
-    live_etags: HashMap<PathBuf, String>,
+    /// Maps live target path -> `(etag, sha256)` of the last verified download from primary CDN.
+    live_etags: HashMap<PathBuf, (String, String)>,
     stale_etags: HashMap<(String, String), (String, u32)>,
 }
 
@@ -445,6 +446,9 @@ impl FailoverSyncer {
                                             .hash_cache
                                             .insert(target_path.clone(), (stamp, expected_sha.clone()));
                                     }
+                                    inner
+                                        .stale_etags
+                                        .remove(&(rel_path.clone(), expected_sha.clone()));
                                     synced.push(rel_path.clone());
                                     self.audit.record(
                                         "file_synced_local",
@@ -491,18 +495,20 @@ impl FailoverSyncer {
 
             // Avoid repeatedly downloading (and locking on Windows!) the previous version from
             // primary when primary's Caddy still advertises the exact same ETag.
-            let known_stale_etag = inner
-                .stale_etags
-                .get(&stale_key)
-                .filter(|(_, skips)| *skips < MAX_STALE_ETAG_SKIPS)
-                .map(|(etag, _)| etag.clone())
-                .or_else(|| {
+            let known_stale_etag = match inner.stale_etags.get(&stale_key) {
+                Some((etag, skips)) => (*skips < MAX_STALE_ETAG_SKIPS).then(|| etag.clone()),
+                None => {
                     if target_path.exists() {
-                        inner.live_etags.get(&target_path).cloned()
+                        inner
+                            .live_etags
+                            .get(&target_path)
+                            .filter(|(_, sha)| sha != expected_sha)
+                            .map(|(etag, _)| etag.clone())
                     } else {
                         None
                     }
-                });
+                }
+            };
 
             if !part_matches_hash(&part_path, expected_sha) {
                 if let Some(stale_etag) = known_stale_etag {
@@ -535,15 +541,17 @@ impl FailoverSyncer {
                 .await
             {
                 Ok(DownloadOutcome::Verified { size, etag }) => {
+                    if let Some(etag) = etag {
+                        inner
+                            .live_etags
+                            .insert(target_path.clone(), (etag, expected_sha.clone()));
+                    }
                     match fs_ops::atomic_replace(&part_path, &target_path, &tmp_dir)? {
                         ReplaceOutcome::Replaced => {
                             if let Some(stamp) = FileStamp::from_path(&target_path) {
                                 inner
                                     .hash_cache
                                     .insert(target_path.clone(), (stamp, expected_sha.clone()));
-                            }
-                            if let Some(etag) = etag {
-                                inner.live_etags.insert(target_path.clone(), etag);
                             }
                             inner.stale_etags.remove(&stale_key);
                             live_by_hash.insert(expected_sha.clone(), target_path.clone());
@@ -1312,6 +1320,195 @@ mod tests {
         assert_eq!(s3.synced_last_run, vec!["game.zip"]);
         assert_eq!(get_count.load(Ordering::SeqCst), 2);
         assert_eq!(fs::read(cdn_dir.join("game.zip")).unwrap(), new_bytes);
+
+        // If the mirror's own copy is damaged on disk while primary still serves the valid v2
+        // with the same ETag, the very next sync must re-download and repair it immediately.
+        fs::write(cdn_dir.join("game.zip"), b"damaged").unwrap();
+        let s4 = syncer.apply_manifest_direct(&manifest, "poll").await.unwrap();
+        assert!(s4.pending_files.is_empty());
+        assert_eq!(s4.synced_last_run, vec!["game.zip"]);
+        assert_eq!(get_count.load(Ordering::SeqCst), 3);
+        assert_eq!(fs::read(cdn_dir.join("game.zip")).unwrap(), new_bytes);
+    }
+
+    #[tokio::test]
+    async fn failover_repairs_after_local_copy_swap_and_respects_max_stale_skips() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::RwLock;
+
+        let v1_bytes = b"version-one-payload".to_vec();
+        let v1_sha = hex::encode(Sha256::digest(&v1_bytes));
+        let v2_bytes = b"version-two-payload".to_vec();
+        let v2_sha = hex::encode(Sha256::digest(&v2_bytes));
+        let v3_bytes = b"version-three-payload".to_vec();
+        let v3_sha = hex::encode(Sha256::digest(&v3_bytes));
+
+        let mut initial_files: HashMap<String, (Vec<u8>, String)> = HashMap::new();
+        initial_files.insert("a.zip".into(), (v1_bytes.clone(), "\"etag-a-v1\"".into()));
+        initial_files.insert("b.zip".into(), (v2_bytes.clone(), "\"etag-b-v2\"".into()));
+        let served = Arc::new(RwLock::new(initial_files));
+        let get_count = Arc::new(AtomicUsize::new(0));
+        let head_count = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        {
+            let served = Arc::clone(&served);
+            let get_count = Arc::clone(&get_count);
+            let head_count = Arc::clone(&head_count);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let served = Arc::clone(&served);
+                    let get_count = Arc::clone(&get_count);
+                    let head_count = Arc::clone(&head_count);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let served = Arc::clone(&served);
+                            let get_count = Arc::clone(&get_count);
+                            let head_count = Arc::clone(&head_count);
+                            async move {
+                                let path = req.uri().path().trim_start_matches('/').to_string();
+                                let entry = served.read().unwrap().get(&path).cloned();
+                                let resp = match entry {
+                                    Some((data, etag)) => {
+                                        if req.method() == http::Method::HEAD {
+                                            head_count.fetch_add(1, Ordering::SeqCst);
+                                            Response::builder()
+                                                .status(HttpStatus::OK)
+                                                .header(header::ETAG, etag)
+                                                .body(Full::new(Bytes::new()))
+                                                .unwrap()
+                                        } else {
+                                            get_count.fetch_add(1, Ordering::SeqCst);
+                                            Response::builder()
+                                                .status(HttpStatus::OK)
+                                                .header(header::ETAG, etag)
+                                                .body(Full::new(Bytes::from(data)))
+                                                .unwrap()
+                                        }
+                                    }
+                                    None => Response::builder()
+                                        .status(HttpStatus::NOT_FOUND)
+                                        .body(Full::new(Bytes::from_static(b"not found")))
+                                        .unwrap(),
+                                };
+                                Ok::<_, std::convert::Infallible>(resp)
+                            }
+                        });
+                        let _ = AutoBuilder::new(TokioExecutor::new())
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            });
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cdn_dir = tmp.path().join("cdn-files");
+        let trash_dir = tmp.path().join("trash");
+        let audit_path = tmp.path().join("failover-audit.jsonl");
+
+        let cfg = FailoverConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            primary_cdn_base_url: format!("http://{addr}"),
+            cdn_files_dir: cdn_dir.clone(),
+            trash_dir,
+            audit_log_path: audit_path.clone(),
+            delete_unlisted_files: true,
+            protected_files: vec![],
+            sync_protected_from_primary: false,
+            download_timeout_secs: 60,
+            retry_delays_secs: vec![1],
+            webhook_delay_secs: 0,
+            github: GitHubConfig {
+                owner: "org".into(),
+                repo: "cdn-manifest".into(),
+                branch: "main".into(),
+                manifest_path: "manifest.json".into(),
+                token: String::new(),
+                webhook_secret: "whsec".into(),
+                poll_interval_secs: 30,
+            },
+        };
+
+        let audit = Arc::new(AuditLog::new(audit_path));
+        let syncer = FailoverSyncer::new(
+            cfg,
+            audit,
+            build_api_client().unwrap(),
+            build_download_client(60).unwrap(),
+        );
+
+        // 1. Initial sync downloads a.zip (v1) and b.zip (v2).
+        let mut files = BTreeMap::new();
+        files.insert("a.zip".into(), ManifestEntry::Short(v1_sha.clone()));
+        files.insert("b.zip".into(), ManifestEntry::Short(v2_sha.clone()));
+        let s1 = syncer
+            .apply_manifest_direct(&Manifest { version: 1, files }, "test")
+            .await
+            .unwrap();
+        assert!(s1.pending_files.is_empty());
+        assert_eq!(get_count.load(Ordering::SeqCst), 2);
+
+        // 2. Point a.zip to v2 (already on disk at b.zip) -> satisfied via local copy (no GET).
+        let mut files = BTreeMap::new();
+        files.insert("a.zip".into(), ManifestEntry::Short(v2_sha.clone()));
+        files.insert("b.zip".into(), ManifestEntry::Short(v2_sha.clone()));
+        let s2 = syncer
+            .apply_manifest_direct(&Manifest { version: 1, files }, "test")
+            .await
+            .unwrap();
+        assert!(s2.pending_files.is_empty());
+        assert_eq!(get_count.load(Ordering::SeqCst), 2);
+        assert_eq!(fs::read(cdn_dir.join("a.zip")).unwrap(), v2_bytes);
+
+        // 3. Revert a.zip back to v1 while primary still serves a.zip = v1 with unchanged ETag.
+        //    Must re-download immediately instead of treating "etag-a-v1" as stale.
+        let mut files = BTreeMap::new();
+        files.insert("a.zip".into(), ManifestEntry::Short(v1_sha.clone()));
+        files.insert("b.zip".into(), ManifestEntry::Short(v2_sha.clone()));
+        let s3 = syncer
+            .apply_manifest_direct(&Manifest { version: 1, files }, "test")
+            .await
+            .unwrap();
+        assert!(s3.pending_files.is_empty());
+        assert_eq!(s3.synced_last_run, vec!["a.zip"]);
+        assert_eq!(get_count.load(Ordering::SeqCst), 3);
+        assert_eq!(fs::read(cdn_dir.join("a.zip")).unwrap(), v1_bytes);
+
+        // 4. Primary updates a.zip to v3 WITHOUT changing its ETag ("etag-a-v1").
+        //    After MAX_STALE_ETAG_SKIPS HEAD-skips, the next sync must force a GET and recover.
+        served
+            .write()
+            .unwrap()
+            .insert("a.zip".into(), (v3_bytes.clone(), "\"etag-a-v1\"".into()));
+        let mut files = BTreeMap::new();
+        files.insert("a.zip".into(), ManifestEntry::Short(v3_sha.clone()));
+        files.insert("b.zip".into(), ManifestEntry::Short(v2_sha.clone()));
+        let m_v3 = Manifest { version: 1, files };
+
+        let heads_before = head_count.load(Ordering::SeqCst);
+        for _ in 0..MAX_STALE_ETAG_SKIPS {
+            let st = syncer.apply_manifest_direct(&m_v3, "poll").await.unwrap();
+            assert_eq!(st.pending_files, vec!["a.zip"]);
+        }
+        assert_eq!(get_count.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            head_count.load(Ordering::SeqCst),
+            heads_before + MAX_STALE_ETAG_SKIPS as usize
+        );
+
+        // (MAX_STALE_ETAG_SKIPS + 1)-th sync must not fall back to live_etags; it forces a GET.
+        let s_recovered = syncer.apply_manifest_direct(&m_v3, "poll").await.unwrap();
+        assert!(s_recovered.pending_files.is_empty());
+        assert_eq!(s_recovered.synced_last_run, vec!["a.zip"]);
+        assert_eq!(get_count.load(Ordering::SeqCst), 4);
+        assert_eq!(fs::read(cdn_dir.join("a.zip")).unwrap(), v3_bytes);
     }
 
     #[cfg(windows)]
