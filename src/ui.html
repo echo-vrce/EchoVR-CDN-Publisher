@@ -234,13 +234,14 @@
               <tr>
                 <th>CDN Path</th>
                 <th>Status</th>
+                <th>Signature</th>
                 <th>Size</th>
                 <th>SHA-256</th>
                 <th>Notes</th>
               </tr>
             </thead>
             <tbody id="manifest-tbody">
-              <tr><td colspan="5" class="muted">Not synced yet.</td></tr>
+              <tr><td colspan="6" class="muted">Not synced yet.</td></tr>
             </tbody>
           </table>
         </div>
@@ -293,8 +294,13 @@
       }[c]));
     }
 
-    function manifestSnippet(path, sha256) {
-      return JSON.stringify({ [path]: { sha256 } }, null, 2).replace(/^\{\n|\n\}$/g, '');
+    function manifestSnippet(path, sha256, size, contentHashes) {
+      const entry = { sha256 };
+      if (size != null) entry.size = size;
+      if (contentHashes && Object.keys(contentHashes).length > 0) {
+        entry.content_hashes = contentHashes;
+      }
+      return JSON.stringify({ [path]: entry }, null, 2).replace(/^\{\n|\n\}$/g, '');
     }
 
     async function api(url, opts = {}) {
@@ -363,12 +369,16 @@
       renderAudit(data.audit || []);
     }
 
+    const stagedMap = new Map();
+
     function renderStaged(items) {
       const tb = $('staged-tbody');
+      stagedMap.clear();
       if (!items.length) {
         tb.innerHTML = '<tr><td colspan="5" class="muted">No files currently waiting in staging.</td></tr>';
         return;
       }
+      items.forEach((item) => stagedMap.set(item.sha256, item));
       tb.innerHTML = items.map((item) => `
         <tr>
           <td class="mono">${esc(item.suggested_path)}<div class="muted">${esc(item.original_filename)}</div></td>
@@ -377,7 +387,7 @@
           <td>${esc(item.uploaded_by_name)}<div class="muted">${esc(item.uploaded_at.slice(0, 19).replace('T', ' '))}Z</div></td>
           <td>
             <div class="actions">
-              <button class="btn btn-sm" onclick="copySnippet('${esc(item.suggested_path)}','${esc(item.sha256)}', this)">Copy JSON</button>
+              <button class="btn btn-sm" onclick="copyStagedSnippet('${esc(item.sha256)}', this)">Copy JSON</button>
               <button class="btn btn-sm" onclick="copyText('${esc(item.sha256)}', this)">Copy SHA</button>
               <button class="btn btn-sm btn-danger" onclick="deleteStaged('${esc(item.sha256)}')">Delete</button>
             </div>
@@ -387,8 +397,11 @@
     }
 
     function renderSync(sync) {
+      const sigSummary = sync.manifest_signed
+        ? ` · Signed (serial #${sync.manifest_serial ?? '?'}, keys: ${(sync.manifest_signers || []).join(', ')})`
+        : ' · Manifest unsigned';
       const meta = sync.last_sync_at
-        ? `Last synced: ${sync.last_sync_at.slice(0, 19).replace('T', ' ')}Z (trigger: ${sync.last_source || 'unknown'})`
+        ? `Last synced: ${sync.last_sync_at.slice(0, 19).replace('T', ' ')}Z (trigger: ${sync.last_source || 'unknown'})${sigSummary}`
         : 'Waiting for first GitHub sync...';
       $('sync-meta').textContent = meta;
 
@@ -420,7 +433,7 @@
       const files = sync.manifest_files || [];
       const tb = $('manifest-tbody');
       if (!files.length) {
-        tb.innerHTML = '<tr><td colspan="5" class="muted">No files listed in manifest.json yet.</td></tr>';
+        tb.innerHTML = '<tr><td colspan="6" class="muted">No files listed in manifest.json yet.</td></tr>';
         return;
       }
       const base = (state.config.cdn_public_base_url || '').replace(/\/+$/, '');
@@ -429,7 +442,14 @@
           ? '<span class="pill pill-ok">Live</span>'
           : f.status === 'locked'
             ? '<span class="pill pill-warn">Waiting (in use)</span>'
-            : '<span class="pill pill-warn">Missing in staging</span>';
+            : f.status === 'signature_error'
+              ? '<span class="pill pill-warn" style="color:#fca5a5;border-color:#7f1d1d;">Sig Error</span>'
+              : '<span class="pill pill-warn">Missing in staging</span>';
+        const sigPill = f.signature_status === 'signed'
+          ? `<span class="pill pill-ok" title="Signed by ${esc((f.signers || []).join(', '))}">Signed (${esc((f.signers || []).join(','))})</span>`
+          : f.signature_status === 'invalid'
+            ? `<span class="pill pill-warn" title="${esc(f.error || 'Invalid signature')}">Invalid</span>`
+            : `<span class="pill pill-muted" title="${esc(f.error || 'Unsigned')}">Unsigned</span>`;
         const link = (f.status === 'live' || f.status === 'locked')
           ? `<a class="link mono" href="${esc(base)}/${esc(f.path)}" target="_blank" rel="noopener">${esc(f.path)}</a>`
           : `<span class="mono">${esc(f.path)}</span>`;
@@ -437,9 +457,10 @@
           <tr>
             <td>${link}</td>
             <td>${pill}</td>
+            <td>${sigPill}</td>
             <td class="mono">${fmtBytes(f.size)}</td>
             <td class="mono" title="${esc(f.sha256)}">${esc(f.sha256.slice(0, 16))}…</td>
-            <td class="muted">${esc(f.notes || '')}</td>
+            <td class="muted">${esc(f.error || f.notes || '')}</td>
           </tr>
         `;
       }).join('');
@@ -468,8 +489,10 @@
       setTimeout(() => { btn.textContent = old; }, 1200);
     };
 
-    window.copySnippet = async (path, sha256, btn) => {
-      await copyText(manifestSnippet(path, sha256), btn);
+    window.copyStagedSnippet = async (sha256, btn) => {
+      const item = stagedMap.get(sha256);
+      if (!item) return;
+      await copyText(manifestSnippet(item.suggested_path, item.sha256, item.size, item.content_hashes), btn);
     };
 
     window.deleteStaged = async (sha256) => {
@@ -576,7 +599,12 @@
           signal: state.abortCtrl.signal,
         });
 
-        const snippet = manifestSnippet(done.staged.suggested_path, done.staged.sha256);
+        const snippet = manifestSnippet(
+          done.staged.suggested_path,
+          done.staged.sha256,
+          done.staged.size,
+          done.staged.content_hashes
+        );
         $('upload-snippet').textContent = snippet;
         $('upload-result-title').textContent = done.promoted_immediately
           ? 'Uploaded & immediately promoted (already approved in manifest.json)!'

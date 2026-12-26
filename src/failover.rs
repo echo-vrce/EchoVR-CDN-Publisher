@@ -15,10 +15,14 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::audit::AuditLog;
-use crate::config::GitHubConfig;
+use crate::config::{GitHubConfig, SigningConfig};
 use crate::crypto::{is_valid_sha256, random_hex, sha256_file};
 use crate::fs_ops::{self, MoveOutcome, ReplaceOutcome};
 use crate::manifest::Manifest;
+use crate::signing::{
+    manifest_sig_path, sidecar_sig_path, verify_file_matches_package_payload, verify_manifest_sig,
+    verify_package_sig, SerialState, TrustedKey, VerifiedPackageSig,
+};
 use crate::staging::{join_safe_rel, sanitize_rel_path};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -58,6 +62,9 @@ pub struct FailoverConfig {
     #[serde(default = "default_webhook_delay_secs")]
     pub webhook_delay_secs: u64,
     pub github: GitHubConfig,
+    /// Optional Ed25519 manifest & package signature verification settings.
+    #[serde(default)]
+    pub signing: SigningConfig,
 }
 
 fn default_bind_addr() -> String {
@@ -112,6 +119,7 @@ impl FailoverConfig {
         cfg.cdn_files_dir = resolve_rel(&base_dir, &cfg.cdn_files_dir);
         cfg.trash_dir = resolve_rel(&base_dir, &cfg.trash_dir);
         cfg.audit_log_path = resolve_rel(&base_dir, &cfg.audit_log_path);
+        cfg.signing.serial_state_path = resolve_rel(&base_dir, &cfg.signing.serial_state_path);
 
         cfg.validate(config_path)?;
         Ok(cfg)
@@ -149,6 +157,7 @@ impl FailoverConfig {
                 }
             }
         }
+        self.signing.validate(&canonical_cdn)?;
         Ok(())
     }
 }
@@ -169,6 +178,10 @@ pub struct FailoverFileStatus {
     /// `"live"` or `"pending"`
     pub status: String,
     pub size: Option<u64>,
+    /// `"signed"`, `"unsigned"`, or `"invalid"`
+    pub signature_status: String,
+    #[serde(default)]
+    pub signers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -179,6 +192,12 @@ pub struct FailoverSyncStatus {
     pub last_source: Option<String>,
     pub last_etag: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub manifest_signed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_serial: Option<u64>,
+    #[serde(default)]
+    pub manifest_signers: Vec<String>,
     pub synced_last_run: Vec<String>,
     pub trashed_last_run: Vec<String>,
     pub pending_files: Vec<String>,
@@ -216,6 +235,11 @@ impl FileStamp {
 struct FailoverInner {
     etag: Option<String>,
     last_manifest: Option<Manifest>,
+    last_manifest_bytes: Option<Vec<u8>>,
+    manifest_signed: bool,
+    manifest_serial: Option<u64>,
+    manifest_signers: Vec<String>,
+    serial_state: SerialState,
     status: FailoverSyncStatus,
     hash_cache: HashMap<PathBuf, (FileStamp, String)>,
     live_etags: HashMap<PathBuf, String>,
@@ -226,6 +250,7 @@ const MAX_STALE_ETAG_SKIPS: u32 = 10;
 
 pub struct FailoverSyncer {
     cfg: FailoverConfig,
+    trusted_keys: Vec<TrustedKey>,
     audit: Arc<AuditLog>,
     api_http: reqwest::Client,
     download_http: reqwest::Client,
@@ -239,14 +264,22 @@ impl FailoverSyncer {
         api_http: reqwest::Client,
         download_http: reqwest::Client,
     ) -> Self {
+        let trusted_keys = cfg.signing.parsed_keys().unwrap_or_default();
+        let serial_state = SerialState::load(&cfg.signing.serial_state_path);
         Self {
             cfg,
+            trusted_keys,
             audit,
             api_http,
             download_http,
             inner: Mutex::new(FailoverInner {
                 etag: None,
                 last_manifest: None,
+                last_manifest_bytes: None,
+                manifest_signed: false,
+                manifest_serial: None,
+                manifest_signers: Vec::new(),
+                serial_state,
                 status: FailoverSyncStatus::default(),
                 hash_cache: HashMap::new(),
                 live_etags: HashMap::new(),
@@ -265,6 +298,57 @@ impl FailoverSyncer {
 
     pub async fn status(&self) -> FailoverSyncStatus {
         self.inner.lock().await.status.clone()
+    }
+
+    async fn fetch_github_file(&self, repo_rel_path: &str) -> Result<Option<Vec<u8>>> {
+        let gh = &self.cfg.github;
+        let url = format!(
+            "https://api.github.com/repos/{}/{}/contents/{}?ref={}",
+            gh.owner.trim(),
+            gh.repo.trim(),
+            repo_rel_path.trim().trim_start_matches('/'),
+            gh.branch.trim()
+        );
+        let mut req = self
+            .api_http
+            .get(&url)
+            .header(ACCEPT, "application/vnd.github.raw+json")
+            .header(USER_AGENT, "EchoVR-CDN-Failover/0.1")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if !gh.token.trim().is_empty() {
+            req = req.bearer_auth(gh.token.trim());
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("GitHub fetch failed for {repo_rel_path}"))?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("GitHub API returned {status} for {repo_rel_path}: {body}");
+        }
+        Ok(Some(resp.bytes().await?.to_vec()))
+    }
+
+    async fn fetch_primary_sig(&self, rel_path: &str) -> Result<Option<Vec<u8>>> {
+        let sig_url = build_primary_url(&self.cfg.primary_cdn_base_url, &sidecar_sig_path(rel_path));
+        let resp = self
+            .api_http
+            .get(&sig_url)
+            .header(USER_AGENT, "EchoVR-CDN-Failover/0.1")
+            .send()
+            .await
+            .with_context(|| format!("request to {sig_url} failed"))?;
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            bail!("primary CDN returned HTTP {} for {sig_url}", resp.status());
+        }
+        Ok(Some(resp.bytes().await?.to_vec()))
     }
 
     /// Fetch `manifest.json` from GitHub, pull any missing/changed files from the primary CDN
@@ -306,41 +390,103 @@ impl FailoverSyncer {
             }
         };
 
-        let manifest = if resp.status() == StatusCode::NOT_MODIFIED {
-            match inner.last_manifest.clone() {
-                Some(m) => m,
-                None => {
-                    inner.etag = None;
-                    bail!("received 304 Not Modified without cached manifest");
+        let (manifest, manifest_bytes, manifest_changed) =
+            if resp.status() == StatusCode::NOT_MODIFIED {
+                match (inner.last_manifest.clone(), inner.last_manifest_bytes.clone()) {
+                    (Some(m), Some(b)) => (m, b, false),
+                    _ => {
+                        inner.etag = None;
+                        bail!("received 304 Not Modified without cached manifest");
+                    }
                 }
-            }
-        } else if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            let msg = format!("GitHub API returned {status}: {body}");
-            inner.status.last_error = Some(msg.clone());
-            self.audit.record("failover_sync_error", trigger, &msg);
-            bail!(msg);
-        } else {
-            let new_etag = resp
-                .headers()
-                .get(ETAG)
-                .and_then(|v| v.to_str().ok())
-                .map(ToString::to_string);
-            let body = resp.text().await.context("read GitHub manifest body")?;
-            let parsed: Manifest = match serde_json::from_str(&body) {
-                Ok(m) => m,
+            } else if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                let msg = format!("GitHub API returned {status}: {body}");
+                inner.status.last_error = Some(msg.clone());
+                self.audit.record("failover_sync_error", trigger, &msg);
+                bail!(msg);
+            } else {
+                let new_etag = resp
+                    .headers()
+                    .get(ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                let body_bytes = resp
+                    .bytes()
+                    .await
+                    .context("read GitHub manifest body")?
+                    .to_vec();
+                let parsed: Manifest = match serde_json::from_slice(&body_bytes) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let msg = format!("invalid manifest.json JSON: {e}");
+                        inner.status.last_error = Some(msg.clone());
+                        self.audit.record("failover_sync_error", trigger, &msg);
+                        bail!(msg);
+                    }
+                };
+                inner.etag = new_etag;
+                (parsed, body_bytes, true)
+            };
+
+        if !self.trusted_keys.is_empty() && (manifest_changed || force || !inner.manifest_signed) {
+            let msig_repo_path = manifest_sig_path(&gh.manifest_path);
+            match self.fetch_github_file(&msig_repo_path).await {
+                Ok(Some(msig_bytes)) => {
+                    match verify_manifest_sig(
+                        &manifest_bytes,
+                        &msig_bytes,
+                        &self.trusted_keys,
+                        self.cfg.signing.threshold,
+                        inner.serial_state.last_serial,
+                    ) {
+                        Ok(v) => {
+                            if v.payload.serial > inner.serial_state.last_serial {
+                                inner.serial_state.last_serial = v.payload.serial;
+                                if let Err(e) =
+                                    inner.serial_state.save(&self.cfg.signing.serial_state_path)
+                                {
+                                    warn!("failed to persist failover signing serial state: {e:#}");
+                                }
+                            }
+                            inner.manifest_signed = true;
+                            inner.manifest_serial = Some(v.payload.serial);
+                            inner.manifest_signers = v.signers;
+                        }
+                        Err(e) => {
+                            let msg = format!("manifest signature verification failed: {e:#}");
+                            inner.status.last_error = Some(msg.clone());
+                            self.audit.record("failover_sig_error", trigger, &msg);
+                            bail!(msg);
+                        }
+                    }
+                }
+                Ok(None) => {
+                    inner.manifest_signed = false;
+                    inner.manifest_serial = None;
+                    inner.manifest_signers.clear();
+                    if self.cfg.signing.require_signed_manifest {
+                        let msg = format!(
+                            "missing required manifest signature '{msig_repo_path}' on branch '{}'",
+                            gh.branch
+                        );
+                        inner.status.last_error = Some(msg.clone());
+                        self.audit.record("failover_sig_error", trigger, &msg);
+                        bail!(msg);
+                    }
+                }
                 Err(e) => {
-                    let msg = format!("invalid manifest.json JSON: {e}");
+                    let msg = format!("failed to fetch manifest signature: {e:#}");
                     inner.status.last_error = Some(msg.clone());
-                    self.audit.record("failover_sync_error", trigger, &msg);
+                    self.audit.record("failover_sig_error", trigger, &msg);
                     bail!(msg);
                 }
-            };
-            inner.etag = new_etag;
-            inner.last_manifest = Some(parsed.clone());
-            parsed
-        };
+            }
+        }
+
+        inner.last_manifest = Some(manifest.clone());
+        inner.last_manifest_bytes = Some(manifest_bytes);
 
         let res = self.reconcile_locked(&mut inner, &manifest, trigger).await;
         match res {
@@ -363,7 +509,51 @@ impl FailoverSyncer {
     ) -> Result<FailoverSyncStatus> {
         let mut inner = self.inner.lock().await;
         inner.last_manifest = Some(manifest.clone());
+        inner.last_manifest_bytes = Some(serde_json::to_vec(manifest)?);
         self.reconcile_locked(&mut inner, manifest, trigger).await
+    }
+
+    /// Reconcile a signed manifest directly (used in unit tests without hitting GitHub).
+    #[cfg(test)]
+    pub async fn apply_signed_manifest_direct(
+        &self,
+        manifest_bytes: &[u8],
+        manifest_sig: Option<&[u8]>,
+        trigger: &str,
+    ) -> Result<FailoverSyncStatus> {
+        let mut inner = self.inner.lock().await;
+        let manifest: Manifest = serde_json::from_slice(manifest_bytes)?;
+        if !self.trusted_keys.is_empty() {
+            match manifest_sig {
+                Some(msig) => {
+                    let v = verify_manifest_sig(
+                        manifest_bytes,
+                        msig,
+                        &self.trusted_keys,
+                        self.cfg.signing.threshold,
+                        inner.serial_state.last_serial,
+                    )?;
+                    if v.payload.serial > inner.serial_state.last_serial {
+                        inner.serial_state.last_serial = v.payload.serial;
+                        let _ = inner.serial_state.save(&self.cfg.signing.serial_state_path);
+                    }
+                    inner.manifest_signed = true;
+                    inner.manifest_serial = Some(v.payload.serial);
+                    inner.manifest_signers = v.signers;
+                }
+                None => {
+                    inner.manifest_signed = false;
+                    inner.manifest_serial = None;
+                    inner.manifest_signers.clear();
+                    if self.cfg.signing.require_signed_manifest {
+                        bail!("missing required manifest signature");
+                    }
+                }
+            }
+        }
+        inner.last_manifest = Some(manifest.clone());
+        inner.last_manifest_bytes = Some(manifest_bytes.to_vec());
+        self.reconcile_locked(&mut inner, &manifest, trigger).await
     }
 
     async fn reconcile_locked(
@@ -414,11 +604,132 @@ impl FailoverSyncer {
         // 2. Sync each file listed in `manifest.json`.
         for (rel_path, expected_sha, notes) in &validated {
             let target_path = join_safe_rel(&self.cfg.cdn_files_dir, rel_path)?;
+            let sig_rel_path = sidecar_sig_path(rel_path);
+            let target_sig_path = join_safe_rel(&self.cfg.cdn_files_dir, &sig_rel_path)?;
+
+            // Resolve & verify per-package `.sig` sidecar whenever trusted keys are configured.
+            let mut verified_pkg: Option<(VerifiedPackageSig, Vec<u8>)> = None;
+            let mut sig_status = "unsigned".to_string();
+            let mut sig_signers: Vec<String> = Vec::new();
+
+            if !self.trusted_keys.is_empty() {
+                let existing_valid = fs::read(&target_sig_path).ok().and_then(|bytes| {
+                    verify_package_sig(
+                        &bytes,
+                        rel_path,
+                        expected_sha,
+                        &self.trusted_keys,
+                        self.cfg.signing.threshold,
+                    )
+                    .ok()
+                    .map(|v| (v, bytes))
+                });
+
+                if let Some((v, bytes)) = existing_valid {
+                    sig_status = "signed".to_string();
+                    sig_signers = v.signers.clone();
+                    verified_pkg = Some((v, bytes));
+                } else {
+                    match self.fetch_primary_sig(rel_path).await {
+                        Ok(Some(bytes)) => match verify_package_sig(
+                            &bytes,
+                            rel_path,
+                            expected_sha,
+                            &self.trusted_keys,
+                            self.cfg.signing.threshold,
+                        ) {
+                            Ok(v) => {
+                                sig_status = "signed".to_string();
+                                sig_signers = v.signers.clone();
+                                verified_pkg = Some((v, bytes));
+                            }
+                            Err(e) => {
+                                let err_msg = format!("package signature invalid from primary CDN: {e:#}");
+                                warn!(path = %rel_path, error = %err_msg, "refusing file with invalid signature (will retry)");
+                                pending.push(rel_path.clone());
+                                manifest_files.push(FailoverFileStatus {
+                                    path: rel_path.clone(),
+                                    sha256: expected_sha.clone(),
+                                    notes: notes.clone(),
+                                    status: "pending".to_string(),
+                                    size: fs::metadata(&target_path).ok().map(|m| m.len()),
+                                    signature_status: "invalid".to_string(),
+                                    signers: Vec::new(),
+                                    error: Some(err_msg),
+                                });
+                                continue;
+                            }
+                        },
+                        Ok(None) => {
+                            if self.cfg.signing.require_signed_packages {
+                                let err_msg = format!("missing required package signature '{sig_rel_path}' on primary CDN");
+                                warn!(path = %rel_path, error = %err_msg, "waiting for signed sidecar on primary CDN");
+                                pending.push(rel_path.clone());
+                                manifest_files.push(FailoverFileStatus {
+                                    path: rel_path.clone(),
+                                    sha256: expected_sha.clone(),
+                                    notes: notes.clone(),
+                                    status: "pending".to_string(),
+                                    size: fs::metadata(&target_path).ok().map(|m| m.len()),
+                                    signature_status: "unsigned".to_string(),
+                                    signers: Vec::new(),
+                                    error: Some(err_msg),
+                                });
+                                continue;
+                            }
+                        }
+                        Err(e) => {
+                            if self.cfg.signing.require_signed_packages {
+                                let err_msg = format!("failed to fetch package signature from primary CDN: {e:#}");
+                                warn!(path = %rel_path, error = %err_msg, "will retry fetching package signature");
+                                pending.push(rel_path.clone());
+                                manifest_files.push(FailoverFileStatus {
+                                    path: rel_path.clone(),
+                                    sha256: expected_sha.clone(),
+                                    notes: notes.clone(),
+                                    status: "pending".to_string(),
+                                    size: fs::metadata(&target_path).ok().map(|m| m.len()),
+                                    signature_status: "unsigned".to_string(),
+                                    signers: Vec::new(),
+                                    error: Some(err_msg),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
 
             // Already live with matching SHA-256?
             if target_path.exists() {
                 if let Ok(live_sha) = cached_sha256(&mut inner.hash_cache, &target_path) {
                     if live_sha == *expected_sha {
+                        if let Some((vpkg, sig_bytes)) = verified_pkg.as_ref() {
+                            let need_write_sig = fs::read(&target_sig_path)
+                                .map(|existing| existing != *sig_bytes)
+                                .unwrap_or(true);
+                            if need_write_sig {
+                                if let Err(e) = verify_file_matches_package_payload(&target_path, &vpkg.payload) {
+                                    let err_msg = format!("live file failed signed payload verification: {e:#}");
+                                    warn!(path = %rel_path, error = %err_msg, "refusing to write .sig for mismatched live file");
+                                    pending.push(rel_path.clone());
+                                    manifest_files.push(FailoverFileStatus {
+                                        path: rel_path.clone(),
+                                        sha256: expected_sha.clone(),
+                                        notes: notes.clone(),
+                                        status: "pending".to_string(),
+                                        size: fs::metadata(&target_path).ok().map(|m| m.len()),
+                                        signature_status: "invalid".to_string(),
+                                        signers: Vec::new(),
+                                        error: Some(err_msg),
+                                    });
+                                    continue;
+                                }
+                                let tmp_sig = tmp_dir.join(format!("sig_{}", random_hex(8)));
+                                fs::write(&tmp_sig, sig_bytes)?;
+                                let _ = fs_ops::atomic_replace(&tmp_sig, &target_sig_path, &tmp_dir)?;
+                            }
+                        }
                         let size = fs::metadata(&target_path).ok().map(|m| m.len());
                         manifest_files.push(FailoverFileStatus {
                             path: rel_path.clone(),
@@ -426,6 +737,8 @@ impl FailoverSyncer {
                             notes: notes.clone(),
                             status: "live".to_string(),
                             size,
+                            signature_status: sig_status,
+                            signers: sig_signers,
                             error: None,
                         });
                         continue;
@@ -436,49 +749,63 @@ impl FailoverSyncer {
             // Can we copy/hard-link from another already-verified local file with the same hash?
             if let Some(existing_local) = live_by_hash.get(expected_sha).cloned() {
                 if existing_local.exists() {
-                    if let Ok((actual, size)) = sha256_file(&existing_local) {
-                        if actual == *expected_sha {
-                            match promote_local_copy(&existing_local, &target_path, &tmp_dir) {
-                                Ok(ReplaceOutcome::Replaced) => {
-                                    if let Some(stamp) = FileStamp::from_path(&target_path) {
-                                        inner
-                                            .hash_cache
-                                            .insert(target_path.clone(), (stamp, expected_sha.clone()));
-                                    }
-                                    synced.push(rel_path.clone());
-                                    self.audit.record(
-                                        "file_synced_local",
-                                        trigger,
-                                        format!("{rel_path} ({expected_sha}, {size} bytes)"),
-                                    );
-                                    manifest_files.push(FailoverFileStatus {
-                                        path: rel_path.clone(),
-                                        sha256: expected_sha.clone(),
-                                        notes: notes.clone(),
-                                        status: "live".to_string(),
-                                        size: Some(size),
-                                        error: None,
-                                    });
-                                    continue;
+                    let local_ok = if let Some((vpkg, _)) = verified_pkg.as_ref() {
+                        verify_file_matches_package_payload(&existing_local, &vpkg.payload).ok()
+                    } else {
+                        sha256_file(&existing_local)
+                            .ok()
+                            .filter(|(actual, _)| actual == expected_sha)
+                    };
+                    if let Some((_, size)) = local_ok {
+                        match promote_local_copy(&existing_local, &target_path, &tmp_dir) {
+                            Ok(ReplaceOutcome::Replaced) => {
+                                if let Some((_, sig_bytes)) = verified_pkg.as_ref() {
+                                    let tmp_sig = tmp_dir.join(format!("sig_{}", random_hex(8)));
+                                    fs::write(&tmp_sig, sig_bytes)?;
+                                    let _ = fs_ops::atomic_replace(&tmp_sig, &target_sig_path, &tmp_dir)?;
                                 }
-                                Ok(ReplaceOutcome::Locked(err)) => {
-                                    let err_msg = format!(
-                                        "target file is currently in use ({err}); will retry automatically"
-                                    );
-                                    warn!(path = %rel_path, error = %err, "deferred local replace because target file is in use");
-                                    pending.push(rel_path.clone());
-                                    manifest_files.push(FailoverFileStatus {
-                                        path: rel_path.clone(),
-                                        sha256: expected_sha.clone(),
-                                        notes: notes.clone(),
-                                        status: "pending".to_string(),
-                                        size: fs::metadata(&target_path).ok().map(|m| m.len()),
-                                        error: Some(err_msg),
-                                    });
-                                    continue;
+                                if let Some(stamp) = FileStamp::from_path(&target_path) {
+                                    inner
+                                        .hash_cache
+                                        .insert(target_path.clone(), (stamp, expected_sha.clone()));
                                 }
-                                Err(_) => {}
+                                synced.push(rel_path.clone());
+                                self.audit.record(
+                                    "file_synced_local",
+                                    trigger,
+                                    format!("{rel_path} ({expected_sha}, {size} bytes, sig={sig_status})"),
+                                );
+                                manifest_files.push(FailoverFileStatus {
+                                    path: rel_path.clone(),
+                                    sha256: expected_sha.clone(),
+                                    notes: notes.clone(),
+                                    status: "live".to_string(),
+                                    size: Some(size),
+                                    signature_status: sig_status,
+                                    signers: sig_signers,
+                                    error: None,
+                                });
+                                continue;
                             }
+                            Ok(ReplaceOutcome::Locked(err)) => {
+                                let err_msg = format!(
+                                    "target file is currently in use ({err}); will retry automatically"
+                                );
+                                warn!(path = %rel_path, error = %err, "deferred local replace because target file is in use");
+                                pending.push(rel_path.clone());
+                                manifest_files.push(FailoverFileStatus {
+                                    path: rel_path.clone(),
+                                    sha256: expected_sha.clone(),
+                                    notes: notes.clone(),
+                                    status: "pending".to_string(),
+                                    size: fs::metadata(&target_path).ok().map(|m| m.len()),
+                                    signature_status: sig_status,
+                                    signers: sig_signers,
+                                    error: Some(err_msg),
+                                });
+                                continue;
+                            }
+                            Err(_) => {}
                         }
                     }
                 }
@@ -521,6 +848,8 @@ impl FailoverSyncer {
                             notes: notes.clone(),
                             status: "pending".to_string(),
                             size: None,
+                            signature_status: sig_status,
+                            signers: sig_signers,
                             error: Some(err_msg),
                         });
                         continue;
@@ -535,8 +864,32 @@ impl FailoverSyncer {
                 .await
             {
                 Ok(DownloadOutcome::Verified { size, etag }) => {
+                    if let Some((vpkg, _)) = verified_pkg.as_ref() {
+                        if let Err(e) = verify_file_matches_package_payload(&part_path, &vpkg.payload) {
+                            let _ = fs::remove_file(&part_path);
+                            let err_msg = format!("downloaded file failed signed payload check: {e:#}");
+                            warn!(path = %rel_path, error = %err_msg, "discarded downloaded file failing signed payload verification");
+                            pending.push(rel_path.clone());
+                            manifest_files.push(FailoverFileStatus {
+                                path: rel_path.clone(),
+                                sha256: expected_sha.clone(),
+                                notes: notes.clone(),
+                                status: "pending".to_string(),
+                                size: None,
+                                signature_status: "invalid".to_string(),
+                                signers: Vec::new(),
+                                error: Some(err_msg),
+                            });
+                            continue;
+                        }
+                    }
                     match fs_ops::atomic_replace(&part_path, &target_path, &tmp_dir)? {
                         ReplaceOutcome::Replaced => {
+                            if let Some((_, sig_bytes)) = verified_pkg.as_ref() {
+                                let tmp_sig = tmp_dir.join(format!("sig_{}", random_hex(8)));
+                                fs::write(&tmp_sig, sig_bytes)?;
+                                let _ = fs_ops::atomic_replace(&tmp_sig, &target_sig_path, &tmp_dir)?;
+                            }
                             if let Some(stamp) = FileStamp::from_path(&target_path) {
                                 inner
                                     .hash_cache
@@ -548,11 +901,11 @@ impl FailoverSyncer {
                             inner.stale_etags.remove(&stale_key);
                             live_by_hash.insert(expected_sha.clone(), target_path.clone());
                             synced.push(rel_path.clone());
-                            info!(path = %rel_path, sha256 = %expected_sha, size, "synced file from primary CDN");
+                            info!(path = %rel_path, sha256 = %expected_sha, size, sig = %sig_status, "synced file from primary CDN");
                             self.audit.record(
                                 "file_synced",
                                 trigger,
-                                format!("{rel_path} ({expected_sha}, {size} bytes)"),
+                                format!("{rel_path} ({expected_sha}, {size} bytes, sig={sig_status})"),
                             );
                             manifest_files.push(FailoverFileStatus {
                                 path: rel_path.clone(),
@@ -560,12 +913,12 @@ impl FailoverSyncer {
                                 notes: notes.clone(),
                                 status: "live".to_string(),
                                 size: Some(size),
+                                signature_status: sig_status,
+                                signers: sig_signers,
                                 error: None,
                             });
                         }
                         ReplaceOutcome::Locked(err) => {
-                            // Keep verified `part_path` in `.tmp/` so the next retry promotes it
-                            // instantly without re-downloading.
                             let err_msg = format!(
                                 "verified download ready, but target file is currently in use ({err}); will retry automatically"
                             );
@@ -577,6 +930,8 @@ impl FailoverSyncer {
                                 notes: notes.clone(),
                                 status: "pending".to_string(),
                                 size: Some(size),
+                                signature_status: sig_status,
+                                signers: sig_signers,
                                 error: Some(err_msg),
                             });
                         }
@@ -597,6 +952,8 @@ impl FailoverSyncer {
                         notes: notes.clone(),
                         status: "pending".to_string(),
                         size: None,
+                        signature_status: sig_status,
+                        signers: sig_signers,
                         error: Some(err_msg),
                     });
                 }
@@ -610,6 +967,8 @@ impl FailoverSyncer {
                         notes: notes.clone(),
                         status: "pending".to_string(),
                         size: None,
+                        signature_status: sig_status,
+                        signers: sig_signers,
                         error: Some(err_msg),
                     });
                 }
@@ -666,12 +1025,21 @@ impl FailoverSyncer {
                 .filter_map(|p| sanitize_rel_path(p).ok())
                 .collect();
 
+            let desired_sidecars: HashSet<String> = desired_paths
+                .iter()
+                .chain(protected.iter())
+                .map(|p| sidecar_sig_path(p))
+                .collect();
+
             let live_files = walk_relative_files(&self.cfg.cdn_files_dir)?;
             let trash_stamp = OffsetDateTime::now_utc().unix_timestamp().to_string();
             let trash_batch_dir = self.cfg.trash_dir.join(&trash_stamp);
 
             for rel in live_files {
-                if desired_paths.contains(&rel) || protected.contains(&rel) {
+                if desired_paths.contains(&rel)
+                    || protected.contains(&rel)
+                    || desired_sidecars.contains(&rel)
+                {
                     continue;
                 }
                 let src = join_safe_rel(&self.cfg.cdn_files_dir, &rel)?;
@@ -735,6 +1103,9 @@ impl FailoverSyncer {
             last_source: Some(trigger.to_string()),
             last_etag: inner.etag.clone(),
             last_error: None,
+            manifest_signed: inner.manifest_signed,
+            manifest_serial: inner.manifest_serial,
+            manifest_signers: inner.manifest_signers.clone(),
             synced_last_run: synced,
             trashed_last_run: trashed,
             pending_files: pending,
@@ -1150,6 +1521,7 @@ mod tests {
                 webhook_secret: "whsec".into(),
                 poll_interval_secs: 30,
             },
+            signing: Default::default(),
         };
 
         let audit = Arc::new(AuditLog::new(audit_path));
@@ -1280,6 +1652,7 @@ mod tests {
                 webhook_secret: "whsec".into(),
                 poll_interval_secs: 30,
             },
+            signing: Default::default(),
         };
 
         let audit = Arc::new(AuditLog::new(audit_path));
@@ -1361,6 +1734,7 @@ mod tests {
                 webhook_secret: "whsec".into(),
                 poll_interval_secs: 30,
             },
+            signing: Default::default(),
         };
 
         let audit = Arc::new(AuditLog::new(audit_path));
@@ -1405,5 +1779,130 @@ mod tests {
         assert_eq!(s2.trashed_last_run, vec!["obsolete.zip"]);
         assert_eq!(fs::read(&live_game).unwrap(), new_bytes);
         assert!(!old_unlisted.exists());
+    }
+
+    #[tokio::test]
+    async fn failover_verifies_signed_manifest_and_package_sidecars() {
+        use crate::config::SigningConfig;
+        use crate::signing::{sign_manifest_bytes, sign_package_metadata, TrustedKey};
+        use ed25519_dalek::SigningKey;
+
+        let sk = SigningKey::from_bytes(&[88u8; 32]);
+        let wrong_sk = SigningKey::from_bytes(&[99u8; 32]);
+        let tk = TrustedKey {
+            label: "CDN1".into(),
+            verifying_key: sk.verifying_key(),
+        };
+
+        let good_bytes = b"signed-failover-payload".to_vec();
+        let good_sha = hex::encode(Sha256::digest(&good_bytes));
+        let good_sig = serde_json::to_vec(
+            &sign_package_metadata(
+                "pc/prod/good.kfclvl",
+                &good_sha,
+                good_bytes.len() as u64,
+                BTreeMap::new(),
+                &[("CDN1", &sk)],
+                1_700_000_000,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let forged_bytes = b"forged-failover-payload".to_vec();
+        let forged_sha = hex::encode(Sha256::digest(&forged_bytes));
+        let forged_sig = serde_json::to_vec(
+            &sign_package_metadata(
+                "pc/prod/forged.kfclvl",
+                &forged_sha,
+                forged_bytes.len() as u64,
+                BTreeMap::new(),
+                &[("CDN1", &wrong_sk)],
+                1_700_000_000,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut served = HashMap::new();
+        served.insert("pc/prod/good.kfclvl".into(), good_bytes.clone());
+        served.insert("pc/prod/good.kfclvl.sig".into(), good_sig.clone());
+        served.insert("pc/prod/forged.kfclvl".into(), forged_bytes);
+        served.insert("pc/prod/forged.kfclvl.sig".into(), forged_sig);
+        let primary_url = spawn_mock_primary(served).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cdn_dir = tmp.path().join("cdn-files");
+        let trash_dir = tmp.path().join("trash");
+        let audit_path = tmp.path().join("failover-audit.jsonl");
+
+        let cfg = FailoverConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            primary_cdn_base_url: primary_url,
+            cdn_files_dir: cdn_dir.clone(),
+            trash_dir,
+            audit_log_path: audit_path.clone(),
+            delete_unlisted_files: true,
+            protected_files: vec![],
+            sync_protected_from_primary: false,
+            download_timeout_secs: 60,
+            retry_delays_secs: vec![1],
+            webhook_delay_secs: 0,
+            github: GitHubConfig {
+                owner: "org".into(),
+                repo: "cdn-manifest".into(),
+                branch: "signed".into(),
+                manifest_path: "manifest.json".into(),
+                token: String::new(),
+                webhook_secret: "whsec".into(),
+                poll_interval_secs: 30,
+            },
+            signing: SigningConfig {
+                trusted_keys: vec![tk.to_pinned_line()],
+                threshold: 1,
+                require_signed_manifest: true,
+                require_signed_packages: true,
+                serial_state_path: tmp.path().join("failover-serial.json"),
+            },
+        };
+
+        let audit = Arc::new(AuditLog::new(audit_path));
+        let syncer = FailoverSyncer::new(
+            cfg,
+            audit,
+            build_api_client().unwrap(),
+            build_download_client(60).unwrap(),
+        );
+
+        let mut files = BTreeMap::new();
+        files.insert("pc/prod/good.kfclvl".into(), ManifestEntry::Short(good_sha));
+        files.insert("pc/prod/forged.kfclvl".into(), ManifestEntry::Short(forged_sha));
+        let m_bytes = serde_json::to_vec(&Manifest { version: 1, files }).unwrap();
+        let msig = serde_json::to_vec(
+            &sign_manifest_bytes(&m_bytes, 3, &[("CDN1", &sk)], 1_700_000_000).unwrap(),
+        )
+        .unwrap();
+
+        let st = syncer
+            .apply_signed_manifest_direct(&m_bytes, Some(&msig), "test")
+            .await
+            .unwrap();
+        assert!(st.manifest_signed);
+        assert_eq!(st.manifest_serial, Some(3));
+        assert_eq!(st.synced_last_run, vec!["pc/prod/good.kfclvl"]);
+        assert_eq!(st.pending_files, vec!["pc/prod/forged.kfclvl"]);
+        assert_eq!(fs::read(cdn_dir.join("pc/prod/good.kfclvl")).unwrap(), good_bytes);
+        assert_eq!(fs::read(cdn_dir.join("pc/prod/good.kfclvl.sig")).unwrap(), good_sig);
+        assert!(!cdn_dir.join("pc/prod/forged.kfclvl").exists());
+
+        // Rollback serial rejected.
+        let msig_old = serde_json::to_vec(
+            &sign_manifest_bytes(&m_bytes, 2, &[("CDN1", &sk)], 1_700_000_000).unwrap(),
+        )
+        .unwrap();
+        assert!(syncer
+            .apply_signed_manifest_direct(&m_bytes, Some(&msig_old), "rollback")
+            .await
+            .is_err());
     }
 }

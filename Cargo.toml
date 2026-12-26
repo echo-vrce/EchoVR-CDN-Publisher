@@ -16,10 +16,15 @@ path = "src/main.rs"
 name = "cdn-failover"
 path = "src/bin/cdn_failover.rs"
 
+[[bin]]
+name = "cdn-sign"
+path = "src/bin/cdn_sign.rs"
+
 [dependencies]
 anyhow = "1.0.105"
 base64 = "0.23"
 bytes = "1"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4.3"
 http = "1"
 http-body-util = "0.1"
@@ -36,6 +41,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 url = "2.5"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3"

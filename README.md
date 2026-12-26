@@ -289,3 +289,27 @@ You can run **`cdn-failover`**, **Caddy**, and **`cloudflared`** together in Doc
 ### How Clients Fail Over Automatically
 - **Launcher Multi-Mirror (Free):** Configure both `https://cdn.example.com/` and `https://cdn2.example.com/` in your launcher's mirror list—it probes both concurrently via `randomDownloadTestFile` and automatically falls back to the healthy mirror if primary goes down.
 - **Single-URL Failover (Optional):** Use Cloudflare Load Balancing (or swap the `cdn` tunnel route) to point `cdn.example.com` at the backup tunnel during an outage.
+
+---
+
+## 8. Ed25519 Package & Manifest Signing (`cdn-sign`)
+
+To ensure neither a compromised CDN host nor an unapproved GitHub commit can serve tampered packages, signing keys live exclusively inside a protected **`cdn-signing` GitHub Environment** on your `cdn-manifest` repository, while `cdn-publisher`, `cdn-failover`, and `EVR-Runtime` pin only the public keys.
+
+1. **Generate a signing keypair** (once, on a trusted machine):
+   ```powershell
+   .\cdn-sign.exe keygen --out cdn1.key --label CDN1
+   ```
+   - Store the contents of `cdn1.key` in your `cdn-manifest` repository's **`cdn-signing`** GitHub Environment secret as `CDN_SIGNING_KEY` (and then delete or archive `cdn1.key` offline).
+   - Add the printed `CDN1 <base64_pubkey>` line to:
+     - `EVR-Runtime/keys/cdn_pinned.txt`
+     - `signing.trusted_keys` in `publisherconfig.json` and `failoverconfig.json`.
+2. **Backfill existing live packages without changing archive bytes (zero redownload)**:
+   ```powershell
+   .\cdn-sign.exe enrich-manifest --manifest path\to\cdn-manifest\manifest.json --cdn-dir C:\echovr-cdn\cdn-files
+   ```
+   Open a PR on `cdn-manifest` (`main`) with the enriched `manifest.json` (`size` and `content_hashes` added; archive SHA-256s unchanged).
+3. **Install the signing workflow** from `cdn-manifest-sign.yml.example` into `cdn-manifest/.github/workflows/sign-manifest.yml`.
+   - When a PR merges to `main`, the `cdn-signing` Environment workflow signs `manifest.json.sig` (with a monotonic `serial`, no hard expiry) and `sigs/<path>.sig` for every file, and pushes an atomic commit to the `signed` branch.
+   - Point `github.branch` in `publisherconfig.json` and `failoverconfig.json` at `"signed"` and enable `require_signed_manifest` and `require_signed_packages`.
+   - Existing `EVR-Runtime` clients reading `main/manifest.json` remain unaffected while signed clients verify `signed/manifest.json.sig` and `<path>.sig` in place with zero redownload.

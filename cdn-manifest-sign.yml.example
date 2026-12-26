@@ -1,0 +1,92 @@
+# Example GitHub Actions workflow for `echo-vrce/cdn-manifest/.github/workflows/sign-manifest.yml`
+#
+# Security model:
+#   - `main` remains strictly 2-person PR-protected (no bot push bypass needed).
+#   - On merge to `main`, this workflow waits on the protected `cdn-signing` GitHub Environment
+#     (configure required reviewers and restrict deployment branches to `main`).
+#   - `secrets.CDN_SIGNING_KEY` (base64 32-byte Ed25519 private key from `cdn-sign keygen`)
+#     signs `manifest.json.sig` (monotonic serial, no expiry) and every `sigs/<path>.sig`.
+#   - Everything is committed atomically to the `signed` branch in a single commit, so
+#     `manifest.json`, `manifest.json.sig`, and `sigs/<path>.sig` are never out of sync.
+name: Sign CDN Manifest
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - manifest.json
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sign-cdn-manifest
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    environment: cdn-signing
+    steps:
+      - name: Checkout main (manifest source)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: main-src
+
+      - name: Checkout existing signed branch (to read previous monotonic serial)
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          ref: signed
+          path: prev-signed
+
+      - name: Checkout EchoVR-CDN-Publisher (cdn-sign CLI)
+        uses: actions/checkout@v4
+        with:
+          repository: echo-vrce/EchoVR-CDN-Publisher
+          ref: package-signing
+          path: publisher-src
+
+      - name: Build cdn-sign
+        run: cargo build --release --manifest-path publisher-src/Cargo.toml --bin cdn-sign
+
+      - name: Sign manifest and all package entries
+        env:
+          CDN_SIGNING_KEY: ${{ secrets.CDN_SIGNING_KEY }}
+          CDN_KEY_LABEL: ${{ vars.CDN_KEY_LABEL || 'CDN1' }}
+        run: |
+          if [ -z "$CDN_SIGNING_KEY" ]; then
+            echo "::error::CDN_SIGNING_KEY secret is not configured in the cdn-signing environment"
+            exit 1
+          fi
+          mkdir -p signed-out
+          PREV_ARG=()
+          if [ -f prev-signed/manifest.json.sig ]; then
+            PREV_ARG=(--prev-sig prev-signed/manifest.json.sig)
+          fi
+          ./publisher-src/target/release/cdn-sign sign-manifest-repo \
+            --key-env CDN_SIGNING_KEY \
+            --label "$CDN_KEY_LABEL" \
+            --manifest main-src/manifest.json \
+            "${PREV_ARG[@]}" \
+            --out-dir signed-out
+
+      - name: Commit and push atomic snapshot to signed branch
+        run: |
+          cd signed-out
+          git init -b signed
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          if git fetch origin signed 2>/dev/null; then
+            git reset --soft origin/signed
+          fi
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to publish."
+            exit 0
+          fi
+          git commit -m "Sign manifest.json from $(git -C ../main-src rev-parse --short HEAD)"
+          git push origin signed

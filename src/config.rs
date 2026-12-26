@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::signing::{parse_trusted_keys, TrustedKey};
+
 /// Discord OAuth2 & guild role configuration loaded from `discordconfig.json`.
 ///
 /// Re-read from disk on login/auth checks so changing `guild_id` or `required_role_ids`
@@ -107,6 +109,73 @@ fn default_poll_interval() -> u64 {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SigningConfig {
+    /// Pinned Ed25519 public keys (`"LABEL BASE64_PUBKEY"` lines).
+    #[serde(default)]
+    pub trusted_keys: Vec<String>,
+    /// Minimum number of distinct trusted keys that must sign (default 1).
+    #[serde(default = "default_signature_threshold")]
+    pub threshold: usize,
+    /// Require a valid `manifest.json.sig` (with monotonic `serial`) before syncing.
+    #[serde(default)]
+    pub require_signed_manifest: bool,
+    /// Require a valid `<path>.sig` for every promoted/synced package.
+    #[serde(default)]
+    pub require_signed_packages: bool,
+    /// Persistent anti-rollback state storing the highest accepted manifest `serial`.
+    #[serde(default = "default_serial_state_path")]
+    pub serial_state_path: PathBuf,
+}
+
+impl Default for SigningConfig {
+    fn default() -> Self {
+        Self {
+            trusted_keys: Vec::new(),
+            threshold: default_signature_threshold(),
+            require_signed_manifest: false,
+            require_signed_packages: false,
+            serial_state_path: default_serial_state_path(),
+        }
+    }
+}
+
+fn default_signature_threshold() -> usize {
+    1
+}
+
+fn default_serial_state_path() -> PathBuf {
+    PathBuf::from("signing-state.json")
+}
+
+impl SigningConfig {
+    pub fn parsed_keys(&self) -> Result<Vec<TrustedKey>> {
+        parse_trusted_keys(&self.trusted_keys)
+    }
+
+    pub fn validate(&self, canonical_cdn: &Path) -> Result<()> {
+        let keys = self.parsed_keys()?;
+        if (self.require_signed_manifest || self.require_signed_packages) && keys.is_empty() {
+            bail!(
+                "signing config requires signatures, but signing.trusted_keys is empty"
+            );
+        }
+        if !keys.is_empty() && self.threshold == 0 {
+            bail!("signing.threshold must be at least 1");
+        }
+        if let Ok(canon) = std::fs::canonicalize(&self.serial_state_path) {
+            if canon.starts_with(canonical_cdn) {
+                bail!(
+                    "SECURITY ERROR: signing.serial_state_path ({}) is inside public cdn_files_dir ({})!",
+                    canon.display(),
+                    canonical_cdn.display()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PublisherConfig {
     #[serde(default = "default_bind_addr")]
     pub bind_addr: String,
@@ -143,6 +212,9 @@ pub struct PublisherConfig {
     #[serde(default = "default_protected_files")]
     pub protected_files: Vec<String>,
     pub github: GitHubConfig,
+    /// Optional Ed25519 manifest & package signature verification settings.
+    #[serde(default)]
+    pub signing: SigningConfig,
 }
 
 fn default_bind_addr() -> String {
@@ -212,6 +284,7 @@ impl PublisherConfig {
         cfg.cdn_files_dir = resolve_rel(&base_dir, &cfg.cdn_files_dir);
         cfg.trash_dir = resolve_rel(&base_dir, &cfg.trash_dir);
         cfg.audit_log_path = resolve_rel(&base_dir, &cfg.audit_log_path);
+        cfg.signing.serial_state_path = resolve_rel(&base_dir, &cfg.signing.serial_state_path);
 
         cfg.validate(config_path)?;
         Ok(cfg)
@@ -254,6 +327,8 @@ impl PublisherConfig {
                 }
             }
         }
+
+        self.signing.validate(&canonical_cdn)?;
 
         Ok(())
     }

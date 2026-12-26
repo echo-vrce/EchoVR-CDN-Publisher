@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::crypto::{is_valid_sha256, random_hex};
+use crate::signing::inspect_package_content_hashes;
 
 /// Strictly validate and normalize a relative CDN path (forward-slash separated).
 /// Rejects path traversal, drive prefixes, backslashes, dotfiles like `.git`/`.tmp`, and control chars.
@@ -93,6 +95,8 @@ pub struct StagedFileMeta {
     pub uploaded_by_id: String,
     pub uploaded_by_name: String,
     pub uploaded_at: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub content_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -298,6 +302,9 @@ impl StagingStore {
             fs::rename(&tmp_blob, &final_blob)?;
         }
 
+        let content_hashes = inspect_package_content_hashes(&final_blob, &meta.suggested_path)
+            .unwrap_or_default();
+
         let staged = StagedFileMeta {
             sha256: sha256.clone(),
             size: written,
@@ -308,6 +315,7 @@ impl StagingStore {
             uploaded_at: OffsetDateTime::now_utc()
                 .format(&Rfc3339)
                 .unwrap_or_default(),
+            content_hashes,
         };
         let meta_json = serde_json::to_vec_pretty(&staged)?;
         fs::write(self.meta_dir().join(format!("{sha256}.json")), meta_json)?;

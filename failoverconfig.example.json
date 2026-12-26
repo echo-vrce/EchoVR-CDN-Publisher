@@ -15,10 +15,19 @@
   "github": {
     "owner": "YOUR_GITHUB_ORG_OR_USER",
     "repo": "cdn-manifest",
-    "branch": "main",
+    "branch": "signed",
     "manifest_path": "manifest.json",
     "token": "",
     "webhook_secret": "REPLACE_WITH_RANDOM_WEBHOOK_SECRET",
     "poll_interval_secs": 30
+  },
+  "signing": {
+    "trusted_keys": [
+      "CDN1 REPLACE_WITH_BASE64_ED25519_PUBKEY"
+    ],
+    "threshold": 1,
+    "require_signed_manifest": true,
+    "require_signed_packages": true,
+    "serial_state_path": "failover-signing-state.json"
   }
 }

@@ -19,10 +19,19 @@
   "github": {
     "owner": "YOUR_GITHUB_ORG_OR_USER",
     "repo": "echovr-cdn-manifest",
-    "branch": "main",
+    "branch": "signed",
     "manifest_path": "manifest.json",
     "token": "",
     "webhook_secret": "REPLACE_WITH_RANDOM_WEBHOOK_SECRET",
     "poll_interval_secs": 60
+  },
+  "signing": {
+    "trusted_keys": [
+      "CDN1 REPLACE_WITH_BASE64_ED25519_PUBKEY"
+    ],
+    "threshold": 1,
+    "require_signed_manifest": true,
+    "require_signed_packages": true,
+    "serial_state_path": "signing-state.json"
   }
 }

@@ -5,4 +5,5 @@ pub mod crypto;
 pub mod failover;
 pub mod fs_ops;
 pub mod manifest;
+pub mod signing;
 pub mod staging;

@@ -15,6 +15,10 @@ use crate::audit::AuditLog;
 use crate::config::PublisherConfig;
 use crate::crypto::{is_valid_sha256, random_hex, sha256_file, verify_hmac_sha256_hex};
 use crate::fs_ops::{self, MoveOutcome, ReplaceOutcome};
+use crate::signing::{
+    manifest_sig_path, repo_package_sig_path, sidecar_sig_path, verify_file_matches_package_payload,
+    verify_manifest_sig, verify_package_sig, SerialState, TrustedKey, VerifiedPackageSig,
+};
 use crate::staging::{join_safe_rel, sanitize_rel_path, StagingStore};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -23,7 +27,11 @@ pub enum ManifestEntry {
     Short(String),
     Detailed {
         sha256: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_hashes: Option<BTreeMap<String, String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         notes: Option<String>,
     },
 }
@@ -33,6 +41,20 @@ impl ManifestEntry {
         match self {
             ManifestEntry::Short(s) => s.trim(),
             ManifestEntry::Detailed { sha256, .. } => sha256.trim(),
+        }
+    }
+
+    pub fn size(&self) -> Option<u64> {
+        match self {
+            ManifestEntry::Short(_) => None,
+            ManifestEntry::Detailed { size, .. } => *size,
+        }
+    }
+
+    pub fn content_hashes(&self) -> Option<&BTreeMap<String, String>> {
+        match self {
+            ManifestEntry::Short(_) => None,
+            ManifestEntry::Detailed { content_hashes, .. } => content_hashes.as_ref(),
         }
     }
 
@@ -61,9 +83,15 @@ pub struct LiveFileStatus {
     pub path: String,
     pub sha256: String,
     pub notes: Option<String>,
-    /// `"live"`, `"locked"`, or `"missing_in_staging"`
+    /// `"live"`, `"locked"`, `"missing_in_staging"`, or `"signature_error"`
     pub status: String,
     pub size: Option<u64>,
+    /// `"signed"`, `"unsigned"`, or `"invalid"`
+    pub signature_status: String,
+    #[serde(default)]
+    pub signers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -72,6 +100,12 @@ pub struct SyncStatus {
     pub last_source: Option<String>,
     pub last_etag: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub manifest_signed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manifest_serial: Option<u64>,
+    #[serde(default)]
+    pub manifest_signers: Vec<String>,
     pub promoted_last_run: Vec<String>,
     pub trashed_last_run: Vec<String>,
     pub missing_in_staging: Vec<String>,
@@ -79,6 +113,8 @@ pub struct SyncStatus {
     pub locked_files: Vec<String>,
     #[serde(default)]
     pub locked_trash_files: Vec<String>,
+    #[serde(default)]
+    pub signature_errors: Vec<String>,
     pub manifest_files: Vec<LiveFileStatus>,
 }
 
@@ -111,12 +147,19 @@ impl FileStamp {
 struct SyncInner {
     etag: Option<String>,
     last_manifest: Option<Manifest>,
+    last_manifest_bytes: Option<Vec<u8>>,
+    manifest_signed: bool,
+    manifest_serial: Option<u64>,
+    manifest_signers: Vec<String>,
+    package_sigs: HashMap<String, Vec<u8>>,
+    serial_state: SerialState,
     status: SyncStatus,
     hash_cache: HashMap<PathBuf, (FileStamp, String)>,
 }
 
 pub struct ManifestSyncer {
     cfg: PublisherConfig,
+    trusted_keys: Vec<TrustedKey>,
     staging: StagingStore,
     audit: Arc<AuditLog>,
     http: reqwest::Client,
@@ -130,14 +173,23 @@ impl ManifestSyncer {
         audit: Arc<AuditLog>,
         http: reqwest::Client,
     ) -> Self {
+        let trusted_keys = cfg.signing.parsed_keys().unwrap_or_default();
+        let serial_state = SerialState::load(&cfg.signing.serial_state_path);
         Self {
             cfg,
+            trusted_keys,
             staging,
             audit,
             http,
             inner: Mutex::new(SyncInner {
                 etag: None,
                 last_manifest: None,
+                last_manifest_bytes: None,
+                manifest_signed: false,
+                manifest_serial: None,
+                manifest_signers: Vec::new(),
+                package_sigs: HashMap::new(),
+                serial_state,
                 status: SyncStatus::default(),
                 hash_cache: HashMap::new(),
             }),
@@ -146,6 +198,39 @@ impl ManifestSyncer {
 
     pub async fn status(&self) -> SyncStatus {
         self.inner.lock().await.status.clone()
+    }
+
+    async fn fetch_github_file(&self, repo_rel_path: &str) -> Result<Option<Vec<u8>>> {
+        let gh = &self.cfg.github;
+        let url = format!(
+            "https://api.github.com/repos/{}/{}/contents/{}?ref={}",
+            gh.owner.trim(),
+            gh.repo.trim(),
+            repo_rel_path.trim().trim_start_matches('/'),
+            gh.branch.trim()
+        );
+        let mut req = self
+            .http
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "application/vnd.github.raw+json")
+            .header(reqwest::header::USER_AGENT, "EchoVR-CDN-Publisher/0.1")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if !gh.token.trim().is_empty() {
+            req = req.bearer_auth(gh.token.trim());
+        }
+        let resp = req
+            .send()
+            .await
+            .with_context(|| format!("GitHub fetch failed for {repo_rel_path}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("GitHub API returned {status} for {repo_rel_path}: {body}");
+        }
+        Ok(Some(resp.bytes().await?.to_vec()))
     }
 
     /// Fetch `manifest.json` from the GitHub repository and reconcile `cdn-files/`.
@@ -187,42 +272,151 @@ impl ManifestSyncer {
             }
         };
 
-        let manifest = if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
-            match inner.last_manifest.clone() {
-                Some(m) => m,
-                None => {
-                    // Shouldn't happen, force refetch next time.
-                    inner.etag = None;
-                    bail!("received 304 Not Modified without cached manifest");
+        let (manifest, manifest_bytes, manifest_changed) =
+            if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+                match (inner.last_manifest.clone(), inner.last_manifest_bytes.clone()) {
+                    (Some(m), Some(b)) => (m, b, false),
+                    _ => {
+                        inner.etag = None;
+                        bail!("received 304 Not Modified without cached manifest");
+                    }
                 }
-            }
-        } else if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            let msg = format!("GitHub API returned {status}: {body}");
-            inner.status.last_error = Some(msg.clone());
-            self.audit.record("manifest_sync_error", trigger, &msg);
-            bail!(msg);
-        } else {
-            let new_etag = resp
-                .headers()
-                .get(reqwest::header::ETAG)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string());
-            let body = resp.text().await.context("read GitHub manifest body")?;
-            let parsed: Manifest = match serde_json::from_str(&body) {
-                Ok(m) => m,
+            } else if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                let msg = format!("GitHub API returned {status}: {body}");
+                inner.status.last_error = Some(msg.clone());
+                self.audit.record("manifest_sync_error", trigger, &msg);
+                bail!(msg);
+            } else {
+                let new_etag = resp
+                    .headers()
+                    .get(reqwest::header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.to_string());
+                let body_bytes = resp
+                    .bytes()
+                    .await
+                    .context("read GitHub manifest body")?
+                    .to_vec();
+                let parsed: Manifest = match serde_json::from_slice(&body_bytes) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let msg = format!("invalid manifest.json JSON: {e}");
+                        inner.status.last_error = Some(msg.clone());
+                        self.audit.record("manifest_sync_error", trigger, &msg);
+                        bail!(msg);
+                    }
+                };
+                inner.etag = new_etag;
+                (parsed, body_bytes, true)
+            };
+
+        // Verify `manifest.json.sig` (monotonic serial) whenever signing keys are configured.
+        if !self.trusted_keys.is_empty() && (manifest_changed || force || !inner.manifest_signed) {
+            let msig_repo_path = manifest_sig_path(&gh.manifest_path);
+            match self.fetch_github_file(&msig_repo_path).await {
+                Ok(Some(msig_bytes)) => {
+                    match verify_manifest_sig(
+                        &manifest_bytes,
+                        &msig_bytes,
+                        &self.trusted_keys,
+                        self.cfg.signing.threshold,
+                        inner.serial_state.last_serial,
+                    ) {
+                        Ok(v) => {
+                            if v.payload.serial > inner.serial_state.last_serial {
+                                inner.serial_state.last_serial = v.payload.serial;
+                                if let Err(e) =
+                                    inner.serial_state.save(&self.cfg.signing.serial_state_path)
+                                {
+                                    warn!("failed to persist signing serial state: {e:#}");
+                                }
+                            }
+                            inner.manifest_signed = true;
+                            inner.manifest_serial = Some(v.payload.serial);
+                            inner.manifest_signers = v.signers;
+                        }
+                        Err(e) => {
+                            let msg = format!("manifest signature verification failed: {e:#}");
+                            inner.status.last_error = Some(msg.clone());
+                            self.audit.record("manifest_sig_error", trigger, &msg);
+                            bail!(msg);
+                        }
+                    }
+                }
+                Ok(None) => {
+                    inner.manifest_signed = false;
+                    inner.manifest_serial = None;
+                    inner.manifest_signers.clear();
+                    if self.cfg.signing.require_signed_manifest {
+                        let msg = format!(
+                            "missing required manifest signature '{msig_repo_path}' on branch '{}'",
+                            gh.branch
+                        );
+                        inner.status.last_error = Some(msg.clone());
+                        self.audit.record("manifest_sig_error", trigger, &msg);
+                        bail!(msg);
+                    }
+                }
                 Err(e) => {
-                    let msg = format!("invalid manifest.json JSON: {e}");
+                    let msg = format!("failed to fetch manifest signature: {e:#}");
                     inner.status.last_error = Some(msg.clone());
-                    self.audit.record("manifest_sync_error", trigger, &msg);
+                    self.audit.record("manifest_sig_error", trigger, &msg);
                     bail!(msg);
                 }
-            };
-            inner.etag = new_etag;
-            inner.last_manifest = Some(parsed.clone());
-            parsed
-        };
+            }
+        }
+
+        // Fetch per-package `.sig` files from `sigs/<path>.sig` on GitHub when trusted keys are configured.
+        if !self.trusted_keys.is_empty() {
+            let mut active_paths = HashSet::new();
+            for (raw_path, entry) in &manifest.files {
+                let Ok(clean_path) = sanitize_rel_path(raw_path) else {
+                    continue;
+                };
+                let expected_sha = entry.sha256().to_ascii_lowercase();
+                if !is_valid_sha256(&expected_sha) {
+                    continue;
+                }
+                active_paths.insert(clean_path.clone());
+
+                let cached_valid = inner
+                    .package_sigs
+                    .get(&clean_path)
+                    .map(|b| {
+                        verify_package_sig(
+                            b,
+                            &clean_path,
+                            &expected_sha,
+                            &self.trusted_keys,
+                            self.cfg.signing.threshold,
+                        )
+                        .is_ok()
+                    })
+                    .unwrap_or(false);
+                if cached_valid && !force {
+                    continue;
+                }
+
+                let repo_sig = repo_package_sig_path(&clean_path);
+                match self.fetch_github_file(&repo_sig).await {
+                    Ok(Some(bytes)) => {
+                        inner.package_sigs.insert(clean_path, bytes);
+                    }
+                    Ok(None) => {
+                        inner.package_sigs.remove(&clean_path);
+                    }
+                    Err(e) => {
+                        warn!(path = %clean_path, error = %format!("{e:#}"), "failed to fetch package signature from GitHub");
+                    }
+                }
+            }
+            inner.package_sigs.retain(|k, _| active_paths.contains(k));
+        }
+
+        inner.last_manifest = Some(manifest.clone());
+        inner.last_manifest_bytes = Some(manifest_bytes);
 
         let result = self.apply_manifest_locked(&mut inner, &manifest, trigger);
         match result {
@@ -259,7 +453,53 @@ impl ManifestSyncer {
     pub async fn apply_manifest_direct(&self, manifest: &Manifest, trigger: &str) -> Result<SyncStatus> {
         let mut inner = self.inner.lock().await;
         inner.last_manifest = Some(manifest.clone());
+        inner.last_manifest_bytes = Some(serde_json::to_vec(manifest)?);
         self.apply_manifest_locked(&mut inner, manifest, trigger)
+    }
+
+    /// Apply a manifest with explicit manifest & package signatures (used in unit tests).
+    #[cfg(test)]
+    pub async fn apply_signed_manifest_direct(
+        &self,
+        manifest_bytes: &[u8],
+        manifest_sig: Option<&[u8]>,
+        package_sigs: HashMap<String, Vec<u8>>,
+        trigger: &str,
+    ) -> Result<SyncStatus> {
+        let mut inner = self.inner.lock().await;
+        let manifest: Manifest = serde_json::from_slice(manifest_bytes)?;
+        if !self.trusted_keys.is_empty() {
+            match manifest_sig {
+                Some(msig) => {
+                    let v = verify_manifest_sig(
+                        manifest_bytes,
+                        msig,
+                        &self.trusted_keys,
+                        self.cfg.signing.threshold,
+                        inner.serial_state.last_serial,
+                    )?;
+                    if v.payload.serial > inner.serial_state.last_serial {
+                        inner.serial_state.last_serial = v.payload.serial;
+                        let _ = inner.serial_state.save(&self.cfg.signing.serial_state_path);
+                    }
+                    inner.manifest_signed = true;
+                    inner.manifest_serial = Some(v.payload.serial);
+                    inner.manifest_signers = v.signers;
+                }
+                None => {
+                    inner.manifest_signed = false;
+                    inner.manifest_serial = None;
+                    inner.manifest_signers.clear();
+                    if self.cfg.signing.require_signed_manifest {
+                        bail!("missing required manifest signature");
+                    }
+                }
+            }
+        }
+        inner.package_sigs = package_sigs;
+        inner.last_manifest = Some(manifest.clone());
+        inner.last_manifest_bytes = Some(manifest_bytes.to_vec());
+        self.apply_manifest_locked(&mut inner, &manifest, trigger)
     }
 
     fn apply_manifest_locked(
@@ -304,15 +544,112 @@ impl ManifestSyncer {
         let mut missing_hashes: HashSet<String> = HashSet::new();
         let mut locked_files = Vec::new();
         let mut locked_hashes: HashSet<String> = HashSet::new();
+        let mut signature_errors = Vec::new();
         let mut manifest_files = Vec::new();
 
         // 2. Promote any missing or outdated files from `staging/blobs/<sha256>`.
         for (rel_path, expected_sha, notes) in &validated {
             let target_path = join_safe_rel(&self.cfg.cdn_files_dir, rel_path)?;
+            let sig_rel_path = sidecar_sig_path(rel_path);
+            let target_sig_path = join_safe_rel(&self.cfg.cdn_files_dir, &sig_rel_path)?;
+
+            // Check per-package detached signature if trusted keys are configured.
+            let fetched_sig = inner.package_sigs.get(rel_path).cloned();
+            let mut verified_pkg: Option<VerifiedPackageSig> = None;
+            let mut sig_status = "unsigned".to_string();
+            let mut sig_signers: Vec<String> = Vec::new();
+
+            if !self.trusted_keys.is_empty() {
+                if let Some(sig_bytes) = fetched_sig.as_deref() {
+                    match verify_package_sig(
+                        sig_bytes,
+                        rel_path,
+                        expected_sha,
+                        &self.trusted_keys,
+                        self.cfg.signing.threshold,
+                    ) {
+                        Ok(v) => {
+                            sig_status = "signed".to_string();
+                            sig_signers = v.signers.clone();
+                            verified_pkg = Some(v);
+                        }
+                        Err(e) => {
+                            let err_msg = format!("invalid package signature: {e:#}");
+                            warn!(path = %rel_path, error = %err_msg, "refusing file with invalid signature");
+                            self.audit.record("package_sig_error", trigger, format!("{rel_path}: {err_msg}"));
+                            signature_errors.push(rel_path.clone());
+                            manifest_files.push(LiveFileStatus {
+                                path: rel_path.clone(),
+                                sha256: expected_sha.clone(),
+                                notes: notes.clone(),
+                                status: "signature_error".to_string(),
+                                size: fs::metadata(&target_path).ok().map(|m| m.len()),
+                                signature_status: "invalid".to_string(),
+                                signers: Vec::new(),
+                                error: Some(err_msg),
+                            });
+                            continue;
+                        }
+                    }
+                } else if self.cfg.signing.require_signed_packages {
+                    let err_msg = format!("missing required package signature 'sigs/{rel_path}.sig'");
+                    warn!(path = %rel_path, error = %err_msg, "refusing unsigned package");
+                    self.audit.record("package_sig_error", trigger, format!("{rel_path}: {err_msg}"));
+                    signature_errors.push(rel_path.clone());
+                    manifest_files.push(LiveFileStatus {
+                        path: rel_path.clone(),
+                        sha256: expected_sha.clone(),
+                        notes: notes.clone(),
+                        status: "signature_error".to_string(),
+                        size: fs::metadata(&target_path).ok().map(|m| m.len()),
+                        signature_status: "unsigned".to_string(),
+                        signers: Vec::new(),
+                        error: Some(err_msg),
+                    });
+                    continue;
+                }
+            }
 
             if target_path.exists() {
                 if let Ok(live_sha) = cached_sha256(&mut inner.hash_cache, &target_path) {
                     if live_sha == *expected_sha {
+                        // Backfill or update the companion `<path>.sig` sidecar without re-promoting the payload!
+                        if let (Some(sig_bytes), Some(vpkg)) = (fetched_sig.as_deref(), verified_pkg.as_ref()) {
+                            let need_write_sig = fs::read(&target_sig_path)
+                                .map(|existing| existing != sig_bytes)
+                                .unwrap_or(true);
+                            if need_write_sig {
+                                if let Err(e) = verify_file_matches_package_payload(&target_path, &vpkg.payload) {
+                                    let err_msg = format!("live file does not match signed package metadata: {e:#}");
+                                    warn!(path = %rel_path, error = %err_msg, "refusing to write .sig for mismatched live file");
+                                    signature_errors.push(rel_path.clone());
+                                    manifest_files.push(LiveFileStatus {
+                                        path: rel_path.clone(),
+                                        sha256: expected_sha.clone(),
+                                        notes: notes.clone(),
+                                        status: "signature_error".to_string(),
+                                        size: fs::metadata(&target_path).ok().map(|m| m.len()),
+                                        signature_status: "invalid".to_string(),
+                                        signers: Vec::new(),
+                                        error: Some(err_msg),
+                                    });
+                                    continue;
+                                }
+                                let tmp_sig = tmp_dir.join(format!("sig_{}", random_hex(8)));
+                                fs::write(&tmp_sig, sig_bytes)?;
+                                match fs_ops::atomic_replace(&tmp_sig, &target_sig_path, &tmp_dir)? {
+                                    ReplaceOutcome::Replaced => {
+                                        self.audit.record("sig_promoted", trigger, format!("{sig_rel_path} ({expected_sha})"));
+                                    }
+                                    ReplaceOutcome::Locked(err) => {
+                                        let _ = fs::remove_file(&tmp_sig);
+                                        warn!(path = %sig_rel_path, error = %err, "deferred .sig update because sidecar is in use");
+                                        locked_files.push(sig_rel_path.clone());
+                                    }
+                                }
+                            }
+                        }
+
                         let size = fs::metadata(&target_path).ok().map(|m| m.len());
                         manifest_files.push(LiveFileStatus {
                             path: rel_path.clone(),
@@ -320,6 +657,9 @@ impl ManifestSyncer {
                             notes: notes.clone(),
                             status: "live".to_string(),
                             size,
+                            signature_status: sig_status,
+                            signers: sig_signers,
+                            error: None,
                         });
                         continue;
                     }
@@ -336,6 +676,9 @@ impl ManifestSyncer {
                     notes: notes.clone(),
                     status: "missing_in_staging".to_string(),
                     size: None,
+                    signature_status: sig_status,
+                    signers: sig_signers,
+                    error: None,
                 });
                 continue;
             }
@@ -356,20 +699,48 @@ impl ManifestSyncer {
                     notes: notes.clone(),
                     status: "locked".to_string(),
                     size,
+                    signature_status: sig_status,
+                    signers: sig_signers,
+                    error: None,
                 });
                 continue;
             }
 
-            // Re-verify the staged blob's SHA-256 on disk before promoting.
-            let (actual_sha, size) = sha256_file(&blob_path)?;
-            if actual_sha != *expected_sha {
-                bail!(
-                    "staged blob integrity mismatch for '{}': expected {}, got {}",
-                    rel_path,
-                    expected_sha,
-                    actual_sha
-                );
-            }
+            // Re-verify the staged blob's SHA-256 (and signed size + zip content_hashes if signed) before promoting.
+            let (actual_sha, size) = if let Some(vpkg) = verified_pkg.as_ref() {
+                match verify_file_matches_package_payload(&blob_path, &vpkg.payload) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let err_msg = format!("staged blob failed signed metadata check: {e:#}");
+                        warn!(path = %rel_path, error = %err_msg, "refusing to promote staged blob");
+                        self.audit.record("package_sig_error", trigger, format!("{rel_path}: {err_msg}"));
+                        signature_errors.push(rel_path.clone());
+                        manifest_files.push(LiveFileStatus {
+                            path: rel_path.clone(),
+                            sha256: expected_sha.clone(),
+                            notes: notes.clone(),
+                            status: "signature_error".to_string(),
+                            size: None,
+                            signature_status: "invalid".to_string(),
+                            signers: Vec::new(),
+                            error: Some(err_msg),
+                        });
+                        continue;
+                    }
+                }
+            } else {
+                let (actual_sha, size) = sha256_file(&blob_path)?;
+                if actual_sha != *expected_sha {
+                    bail!(
+                        "staged blob integrity mismatch for '{}': expected {}, got {}",
+                        rel_path,
+                        expected_sha,
+                        actual_sha
+                    );
+                }
+                (actual_sha, size)
+            };
+            let _ = actual_sha;
 
             if let Some(parent) = target_path.parent() {
                 fs::create_dir_all(parent)
@@ -406,8 +777,25 @@ impl ManifestSyncer {
                         notes: notes.clone(),
                         status: "locked".to_string(),
                         size: existing_size,
+                        signature_status: sig_status,
+                        signers: sig_signers,
+                        error: None,
                     });
                     continue;
+                }
+            }
+
+            // Atomically write companion `<path>.sig` sidecar if we verified a signature.
+            if let Some(sig_bytes) = fetched_sig.as_deref().filter(|_| verified_pkg.is_some()) {
+                let tmp_sig = tmp_dir.join(format!("sig_{}", random_hex(8)));
+                fs::write(&tmp_sig, sig_bytes)?;
+                match fs_ops::atomic_replace(&tmp_sig, &target_sig_path, &tmp_dir)? {
+                    ReplaceOutcome::Replaced => {}
+                    ReplaceOutcome::Locked(err) => {
+                        let _ = fs::remove_file(&tmp_sig);
+                        warn!(path = %sig_rel_path, error = %err, "deferred .sig promotion because sidecar is in use");
+                        locked_files.push(sig_rel_path.clone());
+                    }
                 }
             }
 
@@ -422,7 +810,7 @@ impl ManifestSyncer {
             self.audit.record(
                 "file_promoted",
                 trigger,
-                format!("{rel_path} ({expected_sha}, {size} bytes)"),
+                format!("{rel_path} ({expected_sha}, {size} bytes, sig={sig_status})"),
             );
             manifest_files.push(LiveFileStatus {
                 path: rel_path.clone(),
@@ -430,6 +818,9 @@ impl ManifestSyncer {
                 notes: notes.clone(),
                 status: "live".to_string(),
                 size: Some(size),
+                signature_status: sig_status,
+                signers: sig_signers,
+                error: None,
             });
         }
 
@@ -453,12 +844,21 @@ impl ManifestSyncer {
                 .filter_map(|p| sanitize_rel_path(p).ok())
                 .collect();
 
+            let desired_sidecars: HashSet<String> = desired_paths
+                .iter()
+                .chain(protected.iter())
+                .map(|p| sidecar_sig_path(p))
+                .collect();
+
             let live_files = walk_relative_files(&self.cfg.cdn_files_dir)?;
             let trash_stamp = OffsetDateTime::now_utc().unix_timestamp().to_string();
             let trash_batch_dir = self.cfg.trash_dir.join(&trash_stamp);
 
             for rel in live_files {
-                if desired_paths.contains(&rel) || protected.contains(&rel) {
+                if desired_paths.contains(&rel)
+                    || protected.contains(&rel)
+                    || desired_sidecars.contains(&rel)
+                {
                     continue;
                 }
                 let src = join_safe_rel(&self.cfg.cdn_files_dir, &rel)?;
@@ -515,11 +915,15 @@ impl ManifestSyncer {
             last_source: Some(trigger.to_string()),
             last_etag: inner.etag.clone(),
             last_error: None,
+            manifest_signed: inner.manifest_signed,
+            manifest_serial: inner.manifest_serial,
+            manifest_signers: inner.manifest_signers.clone(),
             promoted_last_run: promoted,
             trashed_last_run: trashed,
             missing_in_staging,
             locked_files,
             locked_trash_files,
+            signature_errors,
             manifest_files,
         };
         inner.status = status.clone();
@@ -673,6 +1077,7 @@ mod tests {
                 webhook_secret: "whsec".into(),
                 poll_interval_secs: 60,
             },
+            signing: Default::default(),
         };
 
         let audit = Arc::new(AuditLog::new(audit_path));
@@ -683,6 +1088,8 @@ mod tests {
             "builds/v35/game.zip".to_string(),
             ManifestEntry::Detailed {
                 sha256: staged.sha256.clone(),
+                size: Some(staged.size),
+                content_hashes: None,
                 notes: Some("v35".into()),
             },
         );
@@ -775,6 +1182,7 @@ mod tests {
                 webhook_secret: "whsec".into(),
                 poll_interval_secs: 60,
             },
+            signing: Default::default(),
         };
 
         let audit = Arc::new(AuditLog::new(audit_path));
@@ -829,5 +1237,198 @@ mod tests {
         assert_eq!(fs::read(&locked_replace_path).unwrap(), new_game);
         assert!(!locked_trash_path.exists());
         assert!(!staging.blob_path(&staged_game.sha256).unwrap().exists());
+    }
+
+    #[tokio::test]
+    async fn enforces_signed_manifest_packages_backfills_sidecars_and_blocks_rollback() {
+        use crate::config::SigningConfig;
+        use crate::signing::{sign_manifest_bytes, sign_package_metadata, TrustedKey};
+        use ed25519_dalek::SigningKey;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let staging_dir = tmp.path().join("staging");
+        let cdn_dir = tmp.path().join("cdn-files");
+        let trash_dir = tmp.path().join("trash");
+        let audit_path = tmp.path().join("audit.jsonl");
+        let serial_path = tmp.path().join("signing-state.json");
+
+        let sk = SigningKey::from_bytes(&[77u8; 32]);
+        let tk = TrustedKey {
+            label: "CDN1".into(),
+            verifying_key: sk.verifying_key(),
+        };
+
+        // Pre-existing live file (zero-redownload backfill scenario) with NO `.sig` yet.
+        fs::create_dir_all(cdn_dir.join("pc/prod")).unwrap();
+        let live_bytes = b"already-live-map-bytes";
+        let live_sha = crate::signing::sha256_bytes_hex(live_bytes);
+        fs::write(cdn_dir.join("pc/prod/existing.kfclvl"), live_bytes).unwrap();
+
+        let staging = StagingStore::new(staging_dir.clone(), 1024 * 1024, 10_000_000).unwrap();
+        let new_bytes = b"brand-new-signed-package";
+        let id = staging
+            .init_upload("pc/prod/new.kfclvl", "new.kfclvl", new_bytes.len() as u64, 1, "u1", "Tester")
+            .unwrap();
+        staging.write_chunk(&id, 0, "u1", new_bytes).unwrap();
+        let staged = staging.complete_upload(&id, "u1").unwrap();
+
+        let cfg = PublisherConfig {
+            bind_addr: "127.0.0.1:0".into(),
+            public_origin: "https://publish.example.com".into(),
+            cdn_public_base_url: "https://cdn.example.com".into(),
+            discord_config_path: tmp.path().join("discordconfig.json"),
+            staging_dir,
+            cdn_files_dir: cdn_dir.clone(),
+            trash_dir,
+            audit_log_path: audit_path.clone(),
+            session_secret: "0123456789abcdef0123456789abcdef".into(),
+            session_ttl_hours: 8,
+            max_chunk_bytes: 1024 * 1024,
+            max_upload_bytes: 10_000_000,
+            delete_unlisted_files: true,
+            prune_staged_after_promote: true,
+            protected_files: vec!["randomDownloadTestFile".into()],
+            github: GitHubConfig {
+                owner: "org".into(),
+                repo: "repo".into(),
+                branch: "signed".into(),
+                manifest_path: "manifest.json".into(),
+                token: String::new(),
+                webhook_secret: "whsec".into(),
+                poll_interval_secs: 60,
+            },
+            signing: SigningConfig {
+                trusted_keys: vec![tk.to_pinned_line()],
+                threshold: 1,
+                require_signed_manifest: true,
+                require_signed_packages: true,
+                serial_state_path: serial_path,
+            },
+        };
+
+        let audit = Arc::new(AuditLog::new(audit_path));
+        let syncer = ManifestSyncer::new(cfg, staging, audit, reqwest::Client::new());
+
+        let mut files = BTreeMap::new();
+        files.insert(
+            "pc/prod/existing.kfclvl".to_string(),
+            ManifestEntry::Detailed {
+                sha256: live_sha.clone(),
+                size: Some(live_bytes.len() as u64),
+                content_hashes: None,
+                notes: None,
+            },
+        );
+        files.insert(
+            "pc/prod/new.kfclvl".to_string(),
+            ManifestEntry::Detailed {
+                sha256: staged.sha256.clone(),
+                size: Some(staged.size),
+                content_hashes: None,
+                notes: None,
+            },
+        );
+        let manifest = Manifest { version: 1, files };
+        let m_bytes = serde_json::to_vec(&manifest).unwrap();
+        let msig_s2 = serde_json::to_vec(
+            &sign_manifest_bytes(&m_bytes, 2, &[("CDN1", &sk)], 1_700_000_000).unwrap(),
+        )
+        .unwrap();
+
+        let existing_sig = serde_json::to_vec(
+            &sign_package_metadata(
+                "pc/prod/existing.kfclvl",
+                &live_sha,
+                live_bytes.len() as u64,
+                BTreeMap::new(),
+                &[("CDN1", &sk)],
+                1_700_000_000,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let new_sig = serde_json::to_vec(
+            &sign_package_metadata(
+                "pc/prod/new.kfclvl",
+                &staged.sha256,
+                staged.size,
+                BTreeMap::new(),
+                &[("CDN1", &sk)],
+                1_700_000_000,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Missing manifest sig is rejected.
+        assert!(syncer
+            .apply_signed_manifest_direct(&m_bytes, None, HashMap::new(), "test")
+            .await
+            .is_err());
+
+        // Missing package sig prevents promotion.
+        let mut partial_sigs = HashMap::new();
+        partial_sigs.insert("pc/prod/existing.kfclvl".to_string(), existing_sig.clone());
+        let st_missing = syncer
+            .apply_signed_manifest_direct(&m_bytes, Some(&msig_s2), partial_sigs, "test")
+            .await
+            .unwrap();
+        assert!(st_missing.manifest_signed);
+        assert_eq!(st_missing.manifest_serial, Some(2));
+        assert_eq!(st_missing.signature_errors, vec!["pc/prod/new.kfclvl"]);
+        assert!(!cdn_dir.join("pc/prod/new.kfclvl").exists());
+        // Already-live file received its backfilled `.sig` sidecar without re-uploading!
+        assert_eq!(
+            fs::read(cdn_dir.join("pc/prod/existing.kfclvl.sig")).unwrap(),
+            existing_sig
+        );
+
+        // With both valid signatures, `new.kfclvl` and its `.sig` promote cleanly.
+        let mut all_sigs = HashMap::new();
+        all_sigs.insert("pc/prod/existing.kfclvl".to_string(), existing_sig.clone());
+        all_sigs.insert("pc/prod/new.kfclvl".to_string(), new_sig.clone());
+        let st_ok = syncer
+            .apply_signed_manifest_direct(&m_bytes, Some(&msig_s2), all_sigs.clone(), "test")
+            .await
+            .unwrap();
+        assert!(st_ok.signature_errors.is_empty());
+        assert_eq!(st_ok.promoted_last_run, vec!["pc/prod/new.kfclvl"]);
+        assert_eq!(fs::read(cdn_dir.join("pc/prod/new.kfclvl")).unwrap(), new_bytes);
+        assert_eq!(fs::read(cdn_dir.join("pc/prod/new.kfclvl.sig")).unwrap(), new_sig);
+
+        // Rollback to serial 1 is strictly rejected.
+        let msig_s1 = serde_json::to_vec(
+            &sign_manifest_bytes(&m_bytes, 1, &[("CDN1", &sk)], 1_700_000_000).unwrap(),
+        )
+        .unwrap();
+        assert!(syncer
+            .apply_signed_manifest_direct(&m_bytes, Some(&msig_s1), all_sigs, "rollback")
+            .await
+            .is_err());
+
+        // Removing `new.kfclvl` from manifest (serial 3) trashes BOTH `new.kfclvl` AND `new.kfclvl.sig`,
+        // while keeping `existing.kfclvl` and `existing.kfclvl.sig`.
+        let mut files3 = BTreeMap::new();
+        files3.insert(
+            "pc/prod/existing.kfclvl".to_string(),
+            ManifestEntry::Short(live_sha),
+        );
+        let m3_bytes = serde_json::to_vec(&Manifest { version: 1, files: files3 }).unwrap();
+        let msig_s3 = serde_json::to_vec(
+            &sign_manifest_bytes(&m3_bytes, 3, &[("CDN1", &sk)], 1_700_000_000).unwrap(),
+        )
+        .unwrap();
+        let mut sigs3 = HashMap::new();
+        sigs3.insert("pc/prod/existing.kfclvl".to_string(), existing_sig);
+        let st3 = syncer
+            .apply_signed_manifest_direct(&m3_bytes, Some(&msig_s3), sigs3, "remove")
+            .await
+            .unwrap();
+        assert!(st3.trashed_last_run.contains(&"pc/prod/new.kfclvl".to_string()));
+        assert!(st3.trashed_last_run.contains(&"pc/prod/new.kfclvl.sig".to_string()));
+        assert!(cdn_dir.join("pc/prod/existing.kfclvl").exists());
+        assert!(cdn_dir.join("pc/prod/existing.kfclvl.sig").exists());
+        assert!(!cdn_dir.join("pc/prod/new.kfclvl").exists());
+        assert!(!cdn_dir.join("pc/prod/new.kfclvl.sig").exists());
     }
 }
